@@ -5,11 +5,11 @@ and coordinates the work, and reports on results, so your AI agents and your peo
 well-led organisation. Your agents keep working in the tools they use today, for example Claude
 Code, Gemini or an open-source model. Plexarm leads the team around them, giving every agent
 direction on the next work and you a clear view of the results. It is for anyone coordinating work
-across many AI agents, repos and projects, and it connects to any MCP client with a token and a URL. You need a Plexarm account and a token: create a free account at plexarm.com, create a token at plexarm.com/me, and run /plexarm:connect to store it and check the connection. To install in Claude Code, type these at its prompt, one at a time: /plugin marketplace add natalabs/plexarm-plugin, then /plugin install plexarm@plexarm.
+across many AI agents, repos and projects, and it connects to any MCP client through one URL, using sign-in or a token. Connect by signing in to Plexarm with a free account: after installing, type /mcp, choose plexarm, then Authenticate, or run /plexarm:connect. A token from plexarm.com/me works too. To install in Claude Code, type these at its prompt, one at a time: /plugin marketplace add natalabs/plexarm-plugin, then /plugin install plexarm@plexarm.
 
-The product is the Plexarm MCP server, which works in MCP clients that can send a token with each request. This plugin is a convenience
-for Claude Code: a two-command install, a helper that reads your token from your operating system's
-credential store, two skills, a team of 26 agents, and five optional hooks. The token is read on your own machine, so Claude surfaces other than Claude Code may not be able to sign in.
+The product is the Plexarm MCP server, which works in MCP clients that can sign in or send a token with each request. This plugin is a convenience
+for Claude Code: a two-command install, a helper that reads a stored token from your operating system's
+credential store when you use one, two skills, a team of 26 agents, and five optional hooks. A stored token is read on your own machine, so in a Claude surface other than Claude Code, use that surface's own sign-in.
 
 ---
 
@@ -29,22 +29,27 @@ If Claude Code will not run these for you, type the slash lines yourself at its 
 
 
 1. **Install** the plugin with the two commands above.
-2. **Create a free account** at <https://plexarm.com>.
-3. **Create a token** at <https://plexarm.com/me> (it is shown once) and store it as described
-   below — or run **`/plexarm:connect`**, which walks you through it without asking you to paste the
-   token into the chat.
-4. **Reconnect** (`/mcp` → plexarm → Reconnect, or start a new session) and ask Claude to run
-   `plexarm_whoami`. It answers with your name and account.
+2. **Sign in.** Type `/mcp`, choose plexarm, then **Authenticate**. Your browser opens: sign in to
+   Plexarm and approve the connection. If you have no account, the sign-in page's **Create one**
+   link makes a free one. Or run **`/plexarm:connect`**, which walks you through it.
+3. **Check it.** Ask Claude to run `plexarm_whoami`. It answers with your name and account.
 
-Until a token is stored, the tools answer every call with a sentence saying where to put one.
+Until a token is stored, the plugin sends no credential, so Claude Code offers sign-in. While a token is stored, sign-in is not offered. If your
+client cannot sign in, or you prefer a token, see **Or use a token** below.
 
 Installing and reconnecting do not start a session, so agents are sent at the next session start, after /clear, on a resume, or when /plexarm:connect runs.
 
 **Prerequisites:** macOS, Linux or Windows. The hooks also need Python 3.10 or newer, installed by your
-system, by python.org or, on macOS, by Homebrew, and on Windows [Git for Windows](https://gitforwindows.org/). On Windows the agent roster sync
-sends no agents.
+system, by python.org or, on macOS, by Homebrew, and on Windows [Git for Windows](https://gitforwindows.org/). The agent roster sync
+works the same way on all three.
 
-### Your token
+### Or use a token
+
+Create a token at <https://plexarm.com/me> (it is shown once), store it in one of the places below,
+then reconnect: `/mcp` → plexarm → Reconnect, or start a new session. `/plexarm:connect` can walk
+you through it without asking you to paste the token into the chat.
+
+To switch to sign-in, or to replace a revoked token by signing in, remove the stored token and reconnect: `security delete-generic-password -s plexarm-api-token` on macOS, `secret-tool clear service plexarm-api-token` on Linux, or delete `~/.config/plexarm/token` (on Windows, `%USERPROFILE%\.config\plexarm\token`).
 
 The plugin reads your token from the first of these that holds one, at the moment Claude Code
 connects. There is no config file to edit.
@@ -62,7 +67,7 @@ already running as you.
 
 **Rotating:** store the new token the same way, then reconnect. On macOS that is `security add-generic-password -U -a "$USER" -s plexarm-api-token -w`. The plugin uses the first store that holds a token (Keychain, then Secret Service, then the file), so replace the token in that same store. On Windows there is one store, the file.
 
-If one Plexarm call fails with a credential, access or connection error but `plexarm_whoami` still answers after you reconnect, the content of that call was probably refused by network security before it reached Plexarm. Your token is not the cause, and rotating it will not help. Describe commands and code in plain words instead of pasting them, and send the call again. If `plexarm_whoami` fails too, the token is the problem: follow the steps to rotate it.
+If one Plexarm call fails with a credential, access or connection error but `plexarm_whoami` still answers after you reconnect, the content of that call was probably refused by network security before it reached Plexarm. Your token is not the cause, and rotating it will not help. Describe commands and code in plain words instead of pasting them, and send the call again. If `plexarm_whoami` fails too, the token is the problem: follow the steps to rotate it. If no token is stored, your sign-in ended or was revoked: type `/mcp`, choose plexarm, then **Authenticate** again.
 
 `PLEXARM_TOKEN` is not used to send anything. The plugin's connection reads the store only.
 
@@ -92,7 +97,7 @@ Once connected, ask Claude in plain words:
 | | |
 |---|---|
 | **MCP connection** | to `https://api.plexarm.com/mcp`, started when the plugin is enabled |
-| **Credential helper** | `helpers/plexarm-headers` — reads your token from the stores above and prints the Authorization header for `https://api.plexarm.com/mcp` and no other destination. On macOS and Linux it also prints, beside a token, `Plexarm-Client-Session`: a one-way hash of the Claude Code process id and start time, so Plexarm can report a session's work as one session after a reconnect. It is not a credential and identifies nothing else. It makes no network call and writes nothing |
+| **Credential helper** | `helpers/plexarm-headers` — reads your token from the stores above and prints the Authorization header for `https://api.plexarm.com/mcp` and no other destination. With no readable token it prints no header, so Claude Code offers sign-in instead. On macOS and Linux it also prints, beside a token, `Plexarm-Client-Session`: a one-way hash of the Claude Code process id and start time, so Plexarm can report a session's work as one session after a reconnect. It is not a credential and identifies nothing else. It makes no network call and writes nothing |
 | **Skills** | `plexarm` (how to pick up, record and close work) and `connect` (setup) |
 | **Agents** | a team of 26, listed below |
 | **Five hooks** | listed under [What leaves your machine](#what-leaves-your-machine). Each can be switched off |
@@ -230,7 +235,7 @@ whose file still exists but which is retired or deleted on your account. It may 
 it added or updated. An agent whose `name` is not a valid agent alias (3 to 64 characters: lowercase letters, digits and hyphens, never two in a row, starting with a letter and not ending with a hyphen) is not added: the session gets one line for that file, naming it and, where it can, suggesting a name that fits. In anyone else's session
 the roster does not change. That session may get one line saying the team is not on the roster, and the agents work as usual.
 If no token is stored, or Plexarm cannot be reached or does not answer normally, it may add one line to the session saying so and what to do.
-The session that first adds the team to the roster adds one line to the session saying the team is installed and to dispatch the General Manager first for a job that spans more than one discipline. A session started with `--setting-sources` reads your folders only when the list includes `user`, and this project's folders only when it includes `project`. A session with `CLAUDE_CONFIG_DIR` set to a folder other than `~/.claude` sends none of the agents in `~/.claude/agents/`, and says so. Where it cannot tell how the session was started, it sends none. It sends the same agents whether or not a person is attending the session. Because your folders are not tied to one project, the names of agents you keep there for other projects reach your Plexarm account too. Switch off: `PLEXARM_HOOKS_OFF=session_start_agent_sync`. The agents stay available.
+The session that first adds the team to the roster adds one line to the session saying the team is installed and to dispatch the General Manager first for a job that spans more than one discipline. A session started with `--setting-sources` reads your folders only when the list includes `user`, and this project's folders only when it includes `project`. A session with `CLAUDE_CONFIG_DIR` set to a folder other than `~/.claude` sends none of the agents in `~/.claude/agents/`, and says so. Where it cannot tell how the session was started, it sends only the plugin's own agents, and says so. It sends the same agents whether or not a person is attending the session. Because your folders are not tied to one project, the names of agents you keep there for other projects reach your Plexarm account too. Switch off: `PLEXARM_HOOKS_OFF=session_start_agent_sync`. The agents stay available.
 
 **Due notice.** On a new session it asks Plexarm what is waiting on you and may add a short note. It can also tell Plexarm when you were told and whether Claude Code reports someone there, so later sessions can show what is new. Switching it off stops both. Switch off:
 `PLEXARM_HOOKS_OFF=session_start_due`.

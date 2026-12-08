@@ -61,7 +61,11 @@ sources are chosen by `--setting-sources` on the command line that started the
 session; without the flag a session loads all of them. A hook is told neither,
 so this one reads the command line of the Claude Code process that ran it. When
 it cannot read that command line, or cannot be sure the process it read is the
-session, it sends nothing and says so in one line.
+session, it sends only the plugin's own agents and says so in one line.
+
+On Windows the same four facts — a process's command line, its parent, its
+folder and the person's home — come from the Windows API, and the walk to the
+Claude Code process goes past the shell processes Git Bash leaves in between.
 
 In Claude Code the `user` source decides every person-level folder and `project`
 every repository folder, whichever tool's folder it is.
@@ -114,6 +118,7 @@ try:
         resolve_token,
         resolve_token_with_source,
         store_token,
+        store_was_read,
     )
 except BaseException:  # noqa: BLE001 - a hook must not fail on its own imports
     import subprocess as _subprocess
@@ -122,8 +127,35 @@ except BaseException:  # noqa: BLE001 - a hook must not fail on its own imports
     STORE_SERVICE = "plexarm-api-token"
     STORE_FILE = ".config/plexarm/token"
     STORE_TIMEOUT_SECONDS = 3.0
+    _FALLBACK_STORE = {"read": True}
 
     def store_token():  # type: ignore[misc]
+        _FALLBACK_STORE["read"] = True
+        if os.name == "nt":
+            # The helper the MCP tools use, by fixed paths; see plexarm_credential.
+            helper = os.path.join(
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "helpers", "plexarm-headers.ps1"
+            )
+            try:
+                completed = _subprocess.run(  # noqa: S603 - absolute path, no shell
+                    [
+                        "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+                        "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                        "-File", helper, "-TokenOnly",
+                    ],  # fmt: skip
+                    capture_output=True,
+                    text=True,
+                    timeout=8.0,
+                    env={"SystemRoot": "C:\\Windows"},
+                    stdin=_subprocess.DEVNULL,
+                    check=False,
+                )
+            except (OSError, _subprocess.SubprocessError):
+                completed = None
+            if completed is None or completed.returncode != 0:
+                _FALLBACK_STORE["read"] = False
+                return None
+            return completed.stdout.strip() or None
         command = None
         if os.path.exists("/usr/bin/security"):
             command = ["/usr/bin/security", "find-generic-password", "-s", STORE_SERVICE, "-w"]
@@ -136,7 +168,10 @@ except BaseException:  # noqa: BLE001 - a hook must not fail on its own imports
                     capture_output=True,
                     text=True,
                     timeout=STORE_TIMEOUT_SECONDS,
-                    env={"PATH": "/usr/bin:/bin"},
+                    env={
+                        "PATH": "/usr/bin:/bin",
+                        "DBUS_SESSION_BUS_ADDRESS": f"unix:path=/run/user/{os.getuid()}/bus",
+                    },
                     stdin=_subprocess.DEVNULL,
                     check=False,
                 )
@@ -149,8 +184,10 @@ except BaseException:  # noqa: BLE001 - a hook must not fail on its own imports
 
             home = pwd.getpwuid(os.getuid()).pw_dir
         except (ImportError, KeyError, OSError):
-            return None
+            home = None
         if not home:
+            if command is None:
+                _FALLBACK_STORE["read"] = False
             return None
         path = os.path.join(home, STORE_FILE)
         try:
@@ -167,6 +204,9 @@ except BaseException:  # noqa: BLE001 - a hook must not fail on its own imports
                 return handle.read().strip() or None
         except OSError:
             return None
+
+    def store_was_read():  # type: ignore[misc]
+        return _FALLBACK_STORE["read"]
 
     def resolve_token_with_source(environ):  # type: ignore[misc]
         value = store_token()
@@ -445,6 +485,10 @@ SESSION_PID_ENV = "CLAUDE_PID"
 #: Claude Code runs a hook command through `sh -c`. A shell that does not
 #: replace itself with the command sits between the session and the hook.
 _SHELLS = frozenset({"sh", "bash", "dash", "zsh", "ksh"})
+#: On Windows a hook command may also pass through `cmd.exe`.
+_WINDOWS_SHELLS = frozenset({"cmd"})
+#: The most shell processes walked past on Windows (see `_host_process`).
+MAX_WINDOWS_SHELLS = 6
 
 #: The most bytes of a command line read.
 MAX_ARGV_BYTES = 1024 * 1024
@@ -477,17 +521,13 @@ ANTIGRAVITY_MARKERS = ("conversationId", "workspacePaths")
 #: Said only under `--report`, in a host with no adapter.
 NO_ADAPTER = "Plexarm: the agent sync does not run in this tool, so no agents were sent."
 
+#: Said when the session's setting sources cannot be told. The plugin's own
+#: agents are still sent: no setting source decides them.
 UNDETERMINED_SOURCES = (
-    "Plexarm: no agents were sent, because this hook could not tell which "
-    "setting sources this session loaded. Tell the person: starting `claude` "
-    "from a terminal and typing /plexarm:connect usually settles it."
-)
-
-#: Said only under `--report`, on Windows, where this hook cannot read which
-#: setting sources a session loaded.
-WINDOWS_NOT_SENT = (
-    "Plexarm: on Windows agent files are not sent automatically. To add the Plexarm "
-    "team, call plexarm_add_agents with team=true. To add other agents, list them there."
+    "Plexarm: your own and this repository's agents were not sent, because this "
+    "hook could not tell which setting sources this session loaded. Tell the "
+    "person: starting `claude` from a terminal and typing /plexarm:connect "
+    "usually settles it, and plexarm_add_agents adds agents by name."
 )
 
 #: What a session is told when nothing reached the account. Fixed text: nothing
@@ -497,10 +537,18 @@ NO_TOKEN_IN_STORE = (
     "token is in the credential store. Tell the person to type /plexarm:connect: "
     "it stores the token and sends them."
 )
+#: Said instead when the store could not be read at all on this machine, so
+#: whether it holds a token is not known.
+STORE_UNREADABLE = (
+    "Plexarm: this session's agents were not sent to your account, because this "
+    "hook could not read the credential store on this machine. Tell the person "
+    "to type /plexarm:connect: it checks the stored token and sends them."
+)
 TOKEN_REFUSED = (
     "Plexarm: this session's agents were not sent to your account, because "
-    "Plexarm did not accept the stored token. Tell the person to type "
-    "/plexarm:connect to replace it."
+    "Plexarm did not accept the stored token. Tell the person they can remove "
+    "the stored token and sign in, or store a new one. /plexarm:connect walks "
+    "through both."
 )
 NO_ANSWER = (
     "Plexarm: this session's agents were not sent to your account, because "
@@ -518,6 +566,313 @@ SWITCHED_OFF = "Plexarm: the agent sync is switched off on this machine."
 NO_AGENT_FILES = "Plexarm: this session has no agent files to send."
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# WINDOWS: the same four reads, from the Windows API through ctypes. No shell,
+# no `wmic`, no PowerShell: each is one or two system calls on a process of the
+# same user. Every function returns None on any failure and never raises.
+# ─────────────────────────────────────────────────────────────────────────────
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_PROCESS_VM_READ = 0x0010
+_TH32CS_SNAPPROCESS = 0x00000002
+#: `NtQueryInformationProcess` classes: the basic block, and the command line
+#: as one string (Windows 8.1 and later).
+_PROCESS_BASIC_INFORMATION = 0
+_PROCESS_COMMAND_LINE_INFORMATION = 60
+#: 64-bit layout: `PEB.ProcessParameters`, then in it
+#: `CurrentDirectory.DosPath` (a UNICODE_STRING: length, then its buffer).
+_PEB_PROCESS_PARAMETERS = 0x20
+_PARAMS_CWD_LENGTH = 0x38
+_PARAMS_CWD_BUFFER = 0x40
+#: Windows profile folder, FOLDERID_Profile.
+_FOLDERID_PROFILE = (0x5E6C858F, 0x0E22, 0x4760, (0x9A, 0xFE, 0xEA, 0x33, 0x17, 0xB6, 0x71, 0x73))
+
+
+def _win_api():
+    """`(ctypes, kernel32, ntdll)` with the signatures this file calls."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    ntdll = ctypes.WinDLL("ntdll")
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.ReadProcessMemory.argtypes = [
+        wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)
+    ]  # fmt: skip
+    kernel32.ReadProcessMemory.restype = wintypes.BOOL
+    kernel32.IsWow64Process.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]
+    kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    ntdll.NtQueryInformationProcess.argtypes = [
+        wintypes.HANDLE, wintypes.ULONG, ctypes.c_void_p, wintypes.ULONG, ctypes.POINTER(wintypes.ULONG)
+    ]  # fmt: skip
+    ntdll.NtQueryInformationProcess.restype = ctypes.c_long
+    return ctypes, kernel32, ntdll
+
+
+def _win_open(kernel32, pid: int, access: int):
+    return kernel32.OpenProcess(access, False, pid) or None
+
+
+def _win_argv(pid: int) -> list[str] | None:
+    """A process's command line, split the way Windows splits it."""
+    ctypes, kernel32, ntdll = _win_api()
+    from ctypes import wintypes
+
+    handle = _win_open(kernel32, pid, _PROCESS_QUERY_LIMITED_INFORMATION)
+    if handle is None:
+        return None
+    try:
+        size = wintypes.ULONG(0)
+        ntdll.NtQueryInformationProcess(handle, _PROCESS_COMMAND_LINE_INFORMATION, None, 0, ctypes.byref(size))
+        if not 0 < size.value <= MAX_ARGV_BYTES:
+            return None
+        buffer = ctypes.create_string_buffer(size.value)
+        status = ntdll.NtQueryInformationProcess(
+            handle, _PROCESS_COMMAND_LINE_INFORMATION, buffer, size, ctypes.byref(size)
+        )
+        if status != 0:
+            return None
+
+        class _Unicode(ctypes.Structure):
+            _fields_ = [("Length", ctypes.c_ushort), ("MaximumLength", ctypes.c_ushort), ("Buffer", ctypes.c_void_p)]
+
+        text = _Unicode.from_buffer(buffer)
+        if not text.Buffer or not text.Length:
+            return None
+        line = ctypes.wstring_at(text.Buffer, text.Length // 2)
+    finally:
+        kernel32.CloseHandle(handle)
+    shell32 = ctypes.WinDLL("shell32")
+    shell32.CommandLineToArgvW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int)]
+    shell32.CommandLineToArgvW.restype = ctypes.POINTER(ctypes.c_wchar_p)
+    count = ctypes.c_int(0)
+    split = shell32.CommandLineToArgvW(line, ctypes.byref(count))
+    if not split:
+        return None
+    try:
+        return [split[index] for index in range(count.value)] or None
+    finally:
+        kernel32.LocalFree(ctypes.cast(split, ctypes.c_void_p))
+
+
+def _win_created(kernel32, ctypes, pid: int) -> int | None:
+    """When process `pid` was created, in FILETIME units, or None."""
+    from ctypes import wintypes
+
+    handle = _win_open(kernel32, pid, _PROCESS_QUERY_LIMITED_INFORMATION)
+    if handle is None:
+        return None
+    try:
+        times = [wintypes.FILETIME() for _ in range(4)]
+        if not kernel32.GetProcessTimes(handle, *[ctypes.byref(t) for t in times]):
+            return None
+        return (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _win_processes() -> list[tuple[int, int, str]]:
+    """Every process, as `(pid, parent pid, executable file name)`, from one
+    Toolhelp32 snapshot. Empty on failure."""
+    ctypes, kernel32, _ntdll = _win_api()
+    from ctypes import wintypes
+
+    class _Entry(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD), ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long), ("dwFlags", wintypes.DWORD), ("szExeFile", ctypes.c_wchar * 260),
+        ]  # fmt: skip
+
+    kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_Entry)]
+    kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_Entry)]
+    snapshot = kernel32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
+    if not snapshot or snapshot == ctypes.c_void_p(-1).value:
+        return []
+    rows: list[tuple[int, int, str]] = []
+    try:
+        entry = _Entry()
+        entry.dwSize = ctypes.sizeof(_Entry)
+        found = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
+        while found:
+            rows.append((entry.th32ProcessID, entry.th32ParentProcessID, entry.szExeFile))
+            found = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
+    finally:
+        kernel32.CloseHandle(snapshot)
+    return rows
+
+
+def _win_born_before(child: int, parent: int) -> bool:
+    """Whether `parent` was created before `child`: a "parent" created after
+    its child is a later process that was given a dead parent's id."""
+    ctypes, kernel32, _ntdll = _win_api()
+    child_born, parent_born = _win_created(kernel32, ctypes, child), _win_created(kernel32, ctypes, parent)
+    return child_born is not None and parent_born is not None and parent_born <= child_born
+
+
+def _win_parent(pid: int) -> int | None:
+    """A process's parent, from a Toolhelp32 snapshot, if it is alive and older
+    than the child."""
+    parent = next((ppid for found, ppid, _exe in _win_processes() if found == pid), None)
+    if not parent or not _win_born_before(pid, parent):
+        return None
+    return parent
+
+
+def _command_key(text: str) -> str:
+    """A path or command line compared the way Windows compares paths."""
+    return text.replace("\\", "/").replace('"', "").lower()
+
+
+#: How Claude Code names a plugin hook in the command it gives Git Bash: the
+#: variable stays unexpanded, as `bash -c 'bash "${CLAUDE_PLUGIN_ROOT}/…"'`.
+_PLUGIN_ROOT_FORMS = ("${CLAUDE_PLUGIN_ROOT}", "$CLAUDE_PLUGIN_ROOT")
+
+
+def _win_hook_session() -> tuple[int, list[str]] | None:
+    """The session, reached from the live shells Claude Code started this hook
+    through, found by their command lines.
+
+    Git Bash cannot replace one of its processes with another: the process
+    that runs `exec` ends, so the hook's own `#!/bin/sh` line and `python.sh`
+    leave this process's parent chain broken where it meets them. The shells
+    Claude Code started are still alive, and their `-c` command names this
+    file, as `${CLAUDE_PLUGIN_ROOT}/hooks/<this file>` or by its full path.
+    Every such shell must lead up to the same one process; two (two sessions
+    starting at once) is None, and the sync sends only what needs no session.
+    """
+    here = os.path.abspath(__file__)
+    root = os.path.dirname(os.path.dirname(here))
+    tail = here[len(root) :]
+    names = {_command_key(here)} | {_command_key(form + tail) for form in _PLUGIN_ROOT_FORMS}
+    shells = _SHELLS | _WINDOWS_SHELLS
+    candidates: list[int] = []
+    for pid, _parent, exe in _win_processes():
+        if pid == os.getpid() or _program(exe).lstrip("-") not in shells:
+            continue
+        argv = _win_argv(pid)
+        if not argv or not _is_shell(argv):
+            continue
+        flags = [index for index, token in enumerate(argv[1:4], start=1) if token.lower() in ("-c", "/c")]
+        if not flags or flags[0] + 1 >= len(argv):
+            continue
+        command = _command_key(argv[flags[0] + 1])
+        if any(name in command for name in names) and _win_born_before(os.getpid(), pid):
+            candidates.append(pid)
+    walked = [_win_walk(pid) for pid in candidates]
+    if not walked or None in walked or len({found[0] for found in walked}) != 1:
+        return None
+    return walked[0]
+
+
+def _win_cwd(pid: int) -> str | None:
+    """A process's working directory, read from its process parameters. Only
+    for a 64-bit process read from a 64-bit Python: no other layout is read."""
+    ctypes, kernel32, ntdll = _win_api()
+    from ctypes import wintypes
+
+    if ctypes.sizeof(ctypes.c_void_p) != 8:
+        return None
+    handle = _win_open(kernel32, pid, _PROCESS_QUERY_LIMITED_INFORMATION | _PROCESS_VM_READ)
+    if handle is None:
+        return None
+    try:
+        wow64 = wintypes.BOOL(0)
+        if not kernel32.IsWow64Process(handle, ctypes.byref(wow64)) or wow64.value:
+            return None
+
+        class _Basic(ctypes.Structure):
+            _fields_ = [
+                ("ExitStatus", ctypes.c_long), ("PebBaseAddress", ctypes.c_void_p),
+                ("AffinityMask", ctypes.c_size_t), ("BasePriority", ctypes.c_long),
+                ("UniqueProcessId", ctypes.c_size_t), ("InheritedFromUniqueProcessId", ctypes.c_size_t),
+            ]  # fmt: skip
+
+        basic = _Basic()
+        if ntdll.NtQueryInformationProcess(
+            handle, _PROCESS_BASIC_INFORMATION, ctypes.byref(basic), ctypes.sizeof(basic), None
+        ):
+            return None
+
+        def read(address: int, size: int) -> bytes | None:
+            out = ctypes.create_string_buffer(size)
+            done = ctypes.c_size_t(0)
+            if not kernel32.ReadProcessMemory(handle, address, out, size, ctypes.byref(done)) or done.value != size:
+                return None
+            return out.raw
+
+        if not basic.PebBaseAddress:
+            return None
+        raw = read(basic.PebBaseAddress + _PEB_PROCESS_PARAMETERS, 8)
+        params = int.from_bytes(raw, "little") if raw else 0
+        if not params:
+            return None
+        length_raw = read(params + _PARAMS_CWD_LENGTH, 2)
+        buffer_raw = read(params + _PARAMS_CWD_BUFFER, 8)
+        if not length_raw or not buffer_raw:
+            return None
+        length = int.from_bytes(length_raw, "little")
+        address = int.from_bytes(buffer_raw, "little")
+        if not length or not address or length % 2:
+            return None
+        text = read(address, length)
+        if text is None:
+            return None
+        path = text.decode("utf-16-le")
+    finally:
+        kernel32.CloseHandle(handle)
+    # `C:\work\` -> `C:\work`; a drive root keeps its separator.
+    if len(path) > 3 and path.endswith("\\"):
+        path = path[:-1]
+    return path or None
+
+
+def _win_profile() -> str | None:
+    """The user's profile folder as Windows records it (FOLDERID_Profile),
+    never `%USERPROFILE%`, which a repository can set for a hook."""
+    import ctypes
+    from ctypes import wintypes
+
+    class _Guid(ctypes.Structure):
+        _fields_ = [
+            ("Data1", ctypes.c_uint32), ("Data2", ctypes.c_uint16),
+            ("Data3", ctypes.c_uint16), ("Data4", ctypes.c_ubyte * 8),
+        ]  # fmt: skip
+
+    first, second, third, rest = _FOLDERID_PROFILE
+    folder = _Guid(first, second, third, (ctypes.c_ubyte * 8)(*rest))
+    shell32 = ctypes.WinDLL("shell32")
+    ole32 = ctypes.WinDLL("ole32")
+    shell32.SHGetKnownFolderPath.argtypes = [
+        ctypes.POINTER(_Guid), wintypes.DWORD, wintypes.HANDLE, ctypes.POINTER(ctypes.c_void_p)
+    ]  # fmt: skip
+    shell32.SHGetKnownFolderPath.restype = ctypes.c_long
+    ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+    path = ctypes.c_void_p()
+    status = shell32.SHGetKnownFolderPath(ctypes.byref(folder), 0, None, ctypes.byref(path))
+    try:
+        if status != 0 or not path.value:
+            return None
+        return ctypes.wstring_at(path.value) or None
+    finally:
+        if path.value:
+            ole32.CoTaskMemFree(path)
+
+
+def _win_safely(read, pid: int):
+    """`read(pid)`, or None on any error: a ctypes call can raise more than
+    `OSError`, and a hook must not fail."""
+    try:
+        return read(pid)
+    except Exception:  # noqa: BLE001 - see the docstring
+        return None
+
+
 def _process_argv(pid: int) -> list[str] | None:
     """The exact argument vector of process `pid`, or None. Never raises.
 
@@ -525,6 +880,8 @@ def _process_argv(pid: int) -> list[str] | None:
     that contains spaces is still one argument.
     """
     try:
+        if sys.platform == "win32":
+            return _win_safely(_win_argv, pid)
         if sys.platform.startswith("linux"):
             with open(f"/proc/{pid}/cmdline", "rb") as handle:
                 raw = handle.read(MAX_ARGV_BYTES + 1)
@@ -577,6 +934,8 @@ def _process_argv(pid: int) -> list[str] | None:
 def _process_parent(pid: int) -> int | None:
     """The parent process id of `pid`, or None. Never raises."""
     try:
+        if sys.platform == "win32":
+            return _win_safely(_win_parent, pid)
         if sys.platform.startswith("linux"):
             with open(f"/proc/{pid}/stat", "rb") as handle:
                 raw = handle.read(4096)
@@ -600,6 +959,8 @@ def _process_parent(pid: int) -> int | None:
 def _process_cwd(pid: int) -> str | None:
     """The working directory of process `pid`, or None. Never raises."""
     try:
+        if sys.platform == "win32":
+            return _win_safely(_win_cwd, pid)
         if sys.platform.startswith("linux"):
             return os.readlink(f"/proc/{pid}/cwd")
         if sys.platform == "darwin":
@@ -618,15 +979,56 @@ def _process_cwd(pid: int) -> str | None:
     return None
 
 
+def _program(arg: str) -> str:
+    """A program's name from its path. On Windows without `.exe` and in lower
+    case, as Windows matches names."""
+    if sys.platform == "win32":
+        name = arg.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        return name[: -len(".exe")] if name.endswith(".exe") else name
+    return os.path.basename(arg)
+
+
 def _is_shell(argv: list[str]) -> bool:
-    """Whether a command line is one of `_SHELLS`; a login shell's `-` is not
-    part of its name."""
-    return bool(argv) and os.path.basename(argv[0]).lstrip("-") in _SHELLS
+    """Whether a command line is one of `_SHELLS` (on Windows, also
+    `_WINDOWS_SHELLS`); a login shell's `-` is not part of its name."""
+    if not argv:
+        return False
+    name = _program(argv[0]).lstrip("-")
+    return name in _SHELLS or (sys.platform == "win32" and name in _WINDOWS_SHELLS)
+
+
+def _win_walk(pid: int) -> tuple[int, list[str]] | None:
+    """From `pid` up past at most `MAX_WINDOWS_SHELLS` shells to the first
+    process that is not one, as `(pid, argv)`, or None where a link cannot be
+    read."""
+    for _ in range(MAX_WINDOWS_SHELLS + 1):
+        argv = _process_argv(pid)
+        if argv is None:
+            return None
+        if not _is_shell(argv):
+            return pid, argv
+        parent = _process_parent(pid)
+        if parent is None:
+            return None
+        pid = parent
+    return None
 
 
 def _host_process() -> tuple[int, list[str]] | None:
     """The process that ran this hook, as `(pid, argv)`, or None: this hook's
-    parent, or the parent of an `sh -c` between them. Whatever host it is."""
+    parent, or the parent of an `sh -c` between them. Whatever host it is.
+
+    On Windows, Git Bash puts shell processes between Claude Code and this
+    one, so the walk goes up past up to `MAX_WINDOWS_SHELLS` shells to the
+    first process that is not one. Where a Git Bash `exec` broke the chain,
+    the walk starts again from the shell Claude Code started for this hook
+    (`_win_hook_session`).
+    """
+    if sys.platform == "win32":
+        found = _win_walk(os.getppid())
+        if found is None:
+            found = _win_safely(lambda _pid: _win_hook_session(), 0)
+        return found
     pid = os.getppid()
     argv = _process_argv(pid)
     if argv is not None and _is_shell(argv) and argv[1:2] == ["-c"]:
@@ -666,6 +1068,9 @@ def _looks_like_claude(argv: list[str]) -> bool:
     the `claude-code` package."""
     for arg in argv[:2]:
         parts = _path_parts(arg)
+        if sys.platform == "win32":
+            # `C:\\Users\\x\\.local\\bin\\claude.exe`, in any case.
+            parts = [_program(part) for part in parts]
         if "claude" in parts or any("claude-code" in part for part in parts):
             return True
     return False
@@ -951,7 +1356,11 @@ def _manager_claim(frontmatter: str, pattern: re.Pattern[str] = _KEY_MANAGER) ->
 
 
 def _user_home() -> str | None:
-    """The caller's home from the password database, not from `$HOME`."""
+    """The caller's home from the password database, not from `$HOME`. On
+    Windows, the profile folder Windows records for the user, not
+    `%USERPROFILE%`."""
+    if sys.platform == "win32":
+        return _win_safely(lambda _pid: _win_profile(), 0)
     try:
         import pwd
 
@@ -1754,20 +2163,19 @@ def main(argv: list[str] | None = None) -> int:
     # by a repository's tracked settings, and this hook sends on its behalf.
     token, source = resolve_token_with_source(os.environ)
     if not token or source != "store":
-        return _emit([NO_TOKEN_IN_STORE] if speaks else [], report)
+        missing = NO_TOKEN_IN_STORE if store_was_read() else STORE_UNREADABLE
+        return _emit([missing] if speaks else [], report)
 
-    scopes = _loaded_scopes(session)
-    if scopes is None and sys.platform == "win32":
-        return _emit([WINDOWS_NOT_SENT], report) if report else 0
-    if scopes is None:
-        return _emit([UNDETERMINED_SOURCES] if speaks else [], report)
     # The plugin's agents load whenever the plugin does, and this hook runs
-    # only when it is loaded: no setting source decides them.
-    scopes = scopes | {SCOPE_PLUGIN}
+    # only when it is loaded: no setting source decides them. So a session
+    # whose sources cannot be told still sends them, and only them.
+    loaded = _loaded_scopes(session)
+    scopes = (loaded if loaded is not None else frozenset()) | {SCOPE_PLUGIN}
+    undetermined = [UNDETERMINED_SOURCES] if loaded is None and speaks else []
     # The session loads Claude's person-level agents from another folder: send
     # none of those. The other tools' person folders are not Claude's.
     skipped_user = SCOPE_USER in scopes and _user_config_elsewhere(_user_home())
-    skipped_lines = [USER_SCOPE_ELSEWHERE] if skipped_user and speaks else []
+    skipped_lines = undetermined + ([USER_SCOPE_ELSEWHERE] if skipped_user and speaks else [])
 
     # An unreadable session folder under `--report` is no folder: no repository scope.
     cwd = _session_cwd() if report else payload.get("cwd")
@@ -1780,7 +2188,7 @@ def main(argv: list[str] | None = None) -> int:
 
     status, answer = sync(token, agents, client_of(shown))
     if status != 200:
-        return _emit([no_send_line(status)] if speaks else [], report)
+        return _emit(undetermined + ([no_send_line(status)] if speaks else []), report)
 
     person = None if report else person_line(answer, files, losers)
     lines = [report_line(answer, scope_of)] if report else ([person] if person else [])

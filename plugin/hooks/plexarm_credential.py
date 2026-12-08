@@ -89,17 +89,23 @@ def _file_token() -> str | None:
         return None
 
 
+def _keychain_tool() -> list[str] | None:
+    """The keychain lookup this machine has, as a fixed argv, or `None`."""
+    if os.path.exists("/usr/bin/security"):
+        return ["/usr/bin/security", "find-generic-password", "-s", STORE_SERVICE, "-w"]
+    if os.path.exists("/usr/bin/secret-tool"):
+        return ["/usr/bin/secret-tool", "lookup", "service", STORE_SERVICE]
+    return None
+
+
 def _keychain_token() -> str | None:
     """The OS keychain, or `None`.
 
     Absolute path, no shell, fixed environment and a hard timeout, because a
     hook's `PATH` can be set by the repository.
     """
-    if os.path.exists("/usr/bin/security"):
-        command = ["/usr/bin/security", "find-generic-password", "-s", STORE_SERVICE, "-w"]
-    elif os.path.exists("/usr/bin/secret-tool"):
-        command = ["/usr/bin/secret-tool", "lookup", "service", STORE_SERVICE]
-    else:
+    command = _keychain_tool()
+    if command is None:
         return None
     try:
         completed = subprocess.run(  # noqa: S603 - absolute path, no shell, fixed argv
@@ -149,17 +155,35 @@ def _windows_token() -> str | None:
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
+        _STORE_STATE["read"] = False
         return None
     if completed.returncode != 0:
+        _STORE_STATE["read"] = False
         return None
     return completed.stdout.strip() or None
 
 
+#: Whether the last `store_token()` could consult the store at all. False only
+#: when no part of it could be read on this machine (PowerShell would not run
+#: on Windows; no keychain tool and no home elsewhere), so that "no token is in
+#: the store" is said only of a store that was read and held none.
+_STORE_STATE = {"read": True}
+
+
+def store_was_read() -> bool:
+    """Whether the last `store_token()` read the store, token or not."""
+    return _STORE_STATE["read"]
+
+
 def store_token() -> str | None:
     """The OS credential store, or `None`. Reads no environment variable."""
+    _STORE_STATE["read"] = True
     if os.name == "nt":
         return _windows_token()
-    return _keychain_token() or _file_token()
+    value = _keychain_token() or _file_token()
+    if value is None and not _keychain_tool() and not _home():
+        _STORE_STATE["read"] = False
+    return value
 
 
 def resolve_token_with_source(environ) -> tuple[str | None, str | None]:

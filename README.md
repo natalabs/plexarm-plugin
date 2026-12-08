@@ -15,7 +15,7 @@ Type each line at the Claude Code prompt, one at a time. Then type /plexarm:conn
 Read [`plugin/README.md`](plugin/README.md) before installing — it lists what the plugin includes, explains each hook, and says what the plugin does and does not
 send. The licence is [`LICENSE`](LICENSE).
 
-The product is the Plexarm MCP server, which works in MCP clients that can send a token with each request.
+The product is the Plexarm MCP server, which works in MCP clients that can sign in or send a token with each request.
 <https://plexarm.com>
 
 ---

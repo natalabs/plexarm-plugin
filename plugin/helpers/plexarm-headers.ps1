@@ -2,8 +2,8 @@
 # the token file in your own user folder. plexarm-headers.cmd runs this file.
 #
 # It prints one line of JSON on stdout and nothing else. Every path that cannot
-# produce a real credential prints the sentinel instead, and the server answers
-# it with a sentence that says how to store a token.
+# produce a real credential prints {} (no header), so Claude Code offers sign-in:
+# it does not offer it while the helper supplies an Authorization header.
 #
 # Where it looks: %USERPROFILE%\.config\plexarm\token, a file only your account
 # can read (Windows administrators aside).
@@ -17,19 +17,18 @@ $ErrorActionPreference = 'Stop'
 
 # Compiled in. The destination is not a parameter and never becomes one.
 $Endpoint = 'https://api.plexarm.com/mcp'
-# The credential this helper prints when it has none. The API carries the same literal.
-$Sentinel = 'plexarm-no-local-credential'
-
 function Write-Header([string] $value) {
     [Console]::Out.WriteLine('{"Authorization":"Bearer ' + $value + '"}')
     exit 0
 }
 
-# Diagnostics go to stderr, for a person running this by hand.
+# Diagnostics go to stderr, for a person running this by hand. Without a token
+# no header is sent at all.
 function Stop-Without([string] $reason) {
     [Console]::Error.WriteLine('plexarm: ' + $reason)
     if ($TokenOnly) { exit 0 }
-    Write-Header $Sentinel
+    [Console]::Out.WriteLine('{}')
+    exit 0
 }
 
 # 1. Where is this going? Answered before the file is opened.
@@ -61,7 +60,7 @@ try {
     $file = [IO.Path]::Combine($folder, 'token')
 
     if (-not $userFolder -or -not [IO.File]::Exists($file)) {
-        Stop-Without "no Plexarm token found at $file. Create one at https://plexarm.com/me and run /plexarm:connect to store it."
+        Stop-Without "no Plexarm token found at $file, so no header is sent and Claude Code offers sign-in: run /mcp, choose plexarm, then Authenticate. To use a token instead, create one at https://plexarm.com/me and store it with /plexarm:connect."
     }
 
     # 2. Only a file nobody else can read or change, in a folder nobody else can change.

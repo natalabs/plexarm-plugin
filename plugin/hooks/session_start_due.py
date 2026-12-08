@@ -41,8 +41,35 @@ except BaseException:  # noqa: BLE001 - a hook must not fail on its own imports
     STORE_SERVICE = "plexarm-api-token"
     STORE_FILE = ".config/plexarm/token"
     STORE_TIMEOUT_SECONDS = 3.0
+    _FALLBACK_STORE = {"read": True}
 
     def store_token():  # type: ignore[misc]
+        _FALLBACK_STORE["read"] = True
+        if os.name == "nt":
+            # The helper the MCP tools use, by fixed paths; see plexarm_credential.
+            helper = os.path.join(
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "helpers", "plexarm-headers.ps1"
+            )
+            try:
+                completed = _subprocess.run(  # noqa: S603 - absolute path, no shell
+                    [
+                        "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+                        "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                        "-File", helper, "-TokenOnly",
+                    ],  # fmt: skip
+                    capture_output=True,
+                    text=True,
+                    timeout=8.0,
+                    env={"SystemRoot": "C:\\Windows"},
+                    stdin=_subprocess.DEVNULL,
+                    check=False,
+                )
+            except (OSError, _subprocess.SubprocessError):
+                completed = None
+            if completed is None or completed.returncode != 0:
+                _FALLBACK_STORE["read"] = False
+                return None
+            return completed.stdout.strip() or None
         command = None
         if os.path.exists("/usr/bin/security"):
             command = ["/usr/bin/security", "find-generic-password", "-s", STORE_SERVICE, "-w"]
@@ -55,7 +82,10 @@ except BaseException:  # noqa: BLE001 - a hook must not fail on its own imports
                     capture_output=True,
                     text=True,
                     timeout=STORE_TIMEOUT_SECONDS,
-                    env={"PATH": "/usr/bin:/bin"},
+                    env={
+                        "PATH": "/usr/bin:/bin",
+                        "DBUS_SESSION_BUS_ADDRESS": f"unix:path=/run/user/{os.getuid()}/bus",
+                    },
                     stdin=_subprocess.DEVNULL,
                     check=False,
                 )
@@ -68,8 +98,10 @@ except BaseException:  # noqa: BLE001 - a hook must not fail on its own imports
 
             home = pwd.getpwuid(os.getuid()).pw_dir
         except (ImportError, KeyError, OSError):
-            return None
+            home = None
         if not home:
+            if command is None:
+                _FALLBACK_STORE["read"] = False
             return None
         path = os.path.join(home, STORE_FILE)
         try:
@@ -86,6 +118,9 @@ except BaseException:  # noqa: BLE001 - a hook must not fail on its own imports
                 return handle.read().strip() or None
         except OSError:
             return None
+
+    def store_was_read():  # type: ignore[misc]
+        return _FALLBACK_STORE["read"]
 
     def resolve_token_with_source(environ):  # type: ignore[misc]
         value = store_token()
@@ -110,7 +145,7 @@ RECEIPT_PATH = "/records/session-notice/receipt"
 
 #: This plugin's version, sent in the User-Agent so the API can tell which hook
 #: asked. Equal to `.claude-plugin/plugin.json`'s `version`.
-PLUGIN_VERSION = "1.24.0"
+PLUGIN_VERSION = "1.25.0"
 USER_AGENT = f"plexarm-plugin-hook/{PLUGIN_VERSION}"
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -179,6 +214,18 @@ FAILURE_LINE = (
     "Plexarm could not count what is waiting on your person: this did not answer, and it "
     "does not mean nothing is waiting. plexarm_next will show it."
 )
+
+#: Printed instead when Plexarm ANSWERED, with a 401: the stored token was refused. "Did not
+#: answer" would be untrue there, and `plexarm_next` would be refused too, so it names the way
+#: back. The hook's own text: the server never prints it (`SESSION_STRINGS` holds the failure line).
+REFUSED_LINE = (
+    "Plexarm could not count what is waiting on your person: Plexarm did not accept the "
+    "stored token, so this does not mean nothing is waiting. /plexarm:connect walks through "
+    "the way back."
+)
+
+#: What `read_notice` returns for that 401, beside a notice tuple or None.
+REFUSED = "refused"
 
 #: Claude Code says whether anyone is attending the session. Absent means
 #: attended: only a positive "nobody is here" is read as unattended.
@@ -273,9 +320,10 @@ def _cut(connection) -> None:
 
 
 def read_notice(connection, token: str, clock: _Clock):
-    """Ask once. Returns `(notice, answer_token, reusable)`, or None on any
-    failure: no answer, a timeout, a status other than 200, or a body that is
-    not exactly the expected shape. **No retry.**
+    """Ask once. Returns `(notice, answer_token, reusable)`; `REFUSED` when
+    Plexarm answered 401 (the stored token was not accepted); or None on any
+    other failure: no answer, a timeout, a status other than 200 or 401, or a
+    body that is not exactly the expected shape. **No retry.**
 
     `reusable` is whether the same connection can carry the answer back: the
     body was read to its end and the server did not say it will close."""
@@ -290,6 +338,8 @@ def read_notice(connection, token: str, clock: _Clock):
         connection.request("GET", API_PATH, headers=_headers(token))
         response = connection.getresponse()
         raw = response.read(MAX_ANSWER_BYTES + 1)
+        if response.status == 401:
+            return REFUSED
         if response.status != 200 or len(raw) > MAX_ANSWER_BYTES:
             return None
         parsed = json.loads(raw.decode("utf-8"))
@@ -370,6 +420,9 @@ def main() -> int:
         answer = read_notice(connection, token, clock)
         if answer is None:
             _emit(FAILURE_LINE)
+            return 0
+        if answer == REFUSED:
+            _emit(REFUSED_LINE)
             return 0
         notice, answer_token, reusable = answer
         if notice is None:

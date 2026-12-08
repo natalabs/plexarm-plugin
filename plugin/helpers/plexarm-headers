@@ -4,10 +4,11 @@
 # its stdout as the request headers (`headersHelper` in .mcp.json).
 #
 # IT PRINTS ONE LINE OF JSON ON STDOUT AND NOTHING ELSE, AND IT ALWAYS EXITS 0.
-# A failing helper makes the client fall back to an OAuth flow whose error names
-# nothing a person can act on. So every path that cannot produce a real
-# credential emits the sentinel below instead, and the server answers it with a
-# sentence that says how to store a token.
+# Every path that cannot produce a real credential prints `{}`: no headers at
+# all. Claude Code then meets Plexarm's plain 401, finds the sign-in it
+# advertises, and shows that the server needs sign-in (/mcp, then Authenticate).
+# Sending any Authorization header here would switch that sign-in off: Claude
+# Code does not offer it while the helper supplies one.
 #
 # Where it looks, in order — the first non-empty answer wins:
 #   1. macOS Keychain        /usr/bin/security find-generic-password -s plexarm-api-token -w
@@ -58,19 +59,21 @@ ENDPOINT=https://api.plexarm.com/mcp
 SERVICE=plexarm-api-token
 TOKEN_FILE_SUFFIX=/.config/plexarm/token
 
-# The credential this helper emits when it has none. It authenticates nothing;
-# the API recognises this exact literal and answers 401 with a sentence naming
-# the credential store. The API carries the same literal, so the two must
-# change together.
-SENTINEL=plexarm-no-local-credential
-
 # Diagnostics go to stderr, which the client does not show, so nothing depends
 # on them. They are for a person running this helper by hand to diagnose it.
 note() { printf 'plexarm: %s\n' "$1" >&2; }
 
-# The ONLY write to stdout in this file. The second argument, when there is one,
-# is the session key field built in step 6 from 32 hex characters and nothing else.
-emit() { printf '{"Authorization":"Bearer %s"%s}\n' "$1" "${2-}"; exit 0; }
+# The ONLY write to stdout in this file. `emit <token>` sends a real credential;
+# its second argument, when there is one, is the session key field built in
+# step 6 from 32 hex characters and nothing else. `emit ''` sends `{}`: no
+# header at all.
+emit() {
+  case "${1-}" in
+    '') set -- '' ;;
+    *) set -- '"Authorization":"Bearer '"$1"'"'"${2-}" ;;
+  esac
+  printf '{%s}\n' "$1"; exit 0
+}
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 1. WHERE IS THIS GOING? Answered BEFORE any store is opened.
@@ -80,7 +83,7 @@ emit() { printf '{"Authorization":"Bearer %s"%s}\n' "$1" "${2-}"; exit 0; }
 destination=${CLAUDE_CODE_MCP_SERVER_URL-}
 if [ "$destination" != "$ENDPOINT" ]; then
   note "refusing to mint a header for [$destination]. This helper authenticates $ENDPOINT and nothing else."
-  emit "$SENTINEL"
+  emit ''
 fi
 
 token=
@@ -114,18 +117,18 @@ if [ -z "$token" ] && [ -n "$file" ] && [ -f "$file" ]; then
   dir_mode=$(/usr/bin/stat -f '%Lp' "$dir" 2>/dev/null) || dir_mode=$(/usr/bin/stat -c '%a' "$dir" 2>/dev/null) || dir_mode=$(/bin/stat -c '%a' "$dir" 2>/dev/null) || dir_mode=
   case "$dir_mode" in
     *[2367]|*[2367]?) note "$dir can be written by other accounts. Run: chmod 700 $dir"
-       emit "$SENTINEL" ;;
+       emit '' ;;
   esac
   # The permission bits are the only protection a plain file has, so a file
   # readable by anyone but its owner is refused rather than used.
   case "$mode" in
     600|400|0600|0400) ;;
     *) note "$file has mode ${mode:-unknown}; only 600 or 400 are accepted. Run: chmod 600 $file"
-       emit "$SENTINEL" ;;
+       emit '' ;;
   esac
   if [ -z "$owner" ] || [ -z "$me" ] || [ "$owner" != "$me" ]; then
     note "$file is owned by uid ${owner:-unknown}, not by uid ${me:-unknown}. Refusing to read another account's credential."
-    emit "$SENTINEL"
+    emit ''
   fi
   token=$(/bin/cat "$file" 2>/dev/null) || token=
 fi
@@ -136,14 +139,14 @@ fi
 token=$(printf '%s' "$token" | /usr/bin/tr -d '\r\n \t')
 
 if [ -z "$token" ]; then
-  note "no Plexarm credential found on this machine. Store one — macOS: security add-generic-password -a \"\$USER\" -s $SERVICE -w (it prompts, so the token never enters your shell history); Linux: secret-tool store --label=\"Plexarm API token\" service $SERVICE; or a file: umask 077; mkdir -p \"\$HOME/.config/plexarm\"; read -rs t && printf %s \"\$t\" > \"\$HOME$TOKEN_FILE_SUFFIX\". Create a token at https://plexarm.com/me; it is shown once."
-  emit "$SENTINEL"
+  note "no Plexarm token found on this machine, so no header is sent and Claude Code offers sign-in: run /mcp, choose plexarm, then Authenticate. To use a token instead, store one — macOS: security add-generic-password -a \"\$USER\" -s $SERVICE -w (it prompts, so the token never enters your shell history); Linux: secret-tool store --label=\"Plexarm API token\" service $SERVICE; or a file: umask 077; mkdir -p \"\$HOME/.config/plexarm\"; read -rs t && printf %s \"\$t\" > \"\$HOME$TOKEN_FILE_SUFFIX\". Create a token at https://plexarm.com/me; it is shown once."
+  emit ''
 fi
 
 case "$token" in
   *[!A-Za-z0-9_.~-]*)
     note "the stored Plexarm credential contains characters a token never has. Store it again, without quotes or trailing text."
-    emit "$SENTINEL" ;;
+    emit '' ;;
 esac
 
 # ─────────────────────────────────────────────────────────────────────────────

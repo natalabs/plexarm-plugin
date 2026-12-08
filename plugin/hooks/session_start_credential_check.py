@@ -63,6 +63,7 @@ from datetime import datetime, timezone
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
     from plexarm_credential import (  # noqa: E402
+        STORE_FILE,
         STORE_SERVICE,
         TOKEN_ENV,
         resolve_token,
@@ -76,8 +77,35 @@ except BaseException:  # noqa: BLE001 - a hook must not fail on its own imports
     STORE_SERVICE = "plexarm-api-token"
     STORE_FILE = ".config/plexarm/token"
     STORE_TIMEOUT_SECONDS = 3.0
+    _FALLBACK_STORE = {"read": True}
 
     def store_token():  # type: ignore[misc]
+        _FALLBACK_STORE["read"] = True
+        if os.name == "nt":
+            # The helper the MCP tools use, by fixed paths; see plexarm_credential.
+            helper = os.path.join(
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "helpers", "plexarm-headers.ps1"
+            )
+            try:
+                completed = _subprocess.run(  # noqa: S603 - absolute path, no shell
+                    [
+                        "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+                        "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                        "-File", helper, "-TokenOnly",
+                    ],  # fmt: skip
+                    capture_output=True,
+                    text=True,
+                    timeout=8.0,
+                    env={"SystemRoot": "C:\\Windows"},
+                    stdin=_subprocess.DEVNULL,
+                    check=False,
+                )
+            except (OSError, _subprocess.SubprocessError):
+                completed = None
+            if completed is None or completed.returncode != 0:
+                _FALLBACK_STORE["read"] = False
+                return None
+            return completed.stdout.strip() or None
         command = None
         if os.path.exists("/usr/bin/security"):
             command = ["/usr/bin/security", "find-generic-password", "-s", STORE_SERVICE, "-w"]
@@ -90,7 +118,10 @@ except BaseException:  # noqa: BLE001 - a hook must not fail on its own imports
                     capture_output=True,
                     text=True,
                     timeout=STORE_TIMEOUT_SECONDS,
-                    env={"PATH": "/usr/bin:/bin"},
+                    env={
+                        "PATH": "/usr/bin:/bin",
+                        "DBUS_SESSION_BUS_ADDRESS": f"unix:path=/run/user/{os.getuid()}/bus",
+                    },
                     stdin=_subprocess.DEVNULL,
                     check=False,
                 )
@@ -103,8 +134,10 @@ except BaseException:  # noqa: BLE001 - a hook must not fail on its own imports
 
             home = pwd.getpwuid(os.getuid()).pw_dir
         except (ImportError, KeyError, OSError):
-            return None
+            home = None
         if not home:
+            if command is None:
+                _FALLBACK_STORE["read"] = False
             return None
         path = os.path.join(home, STORE_FILE)
         try:
@@ -121,6 +154,9 @@ except BaseException:  # noqa: BLE001 - a hook must not fail on its own imports
                 return handle.read().strip() or None
         except OSError:
             return None
+
+    def store_was_read():  # type: ignore[misc]
+        return _FALLBACK_STORE["read"]
 
     def resolve_token_with_source(environ):  # type: ignore[misc]
         value = store_token()
@@ -170,17 +206,24 @@ def switched_on(name: str, environ: dict) -> bool:
         return True
 
 
-#: What the model is told when the credential is missing. The second half asks
-#: the agent to tell the user, because the user is the only one who can repair
-#: it, and the repair is spelled out as commands they can run.
+#: What the model is told when the store holds no usable token.
 #:
-#: `NOTICE` is the case where there is no credential anywhere. `STORE_EMPTY` is
-#: the case where only `PLEXARM_TOKEN` is set: the MCP tools and the hooks that
-#: send read the store only, so the tools will not connect.
+#: Without one, `helpers/plexarm-headers` sends no Authorization header, so
+#: Claude Code meets Plexarm's plain 401 and offers sign-in: the server shows
+#: "needs authentication" until the person runs `/mcp` -> plexarm ->
+#: Authenticate. The hook cannot see whether that sign-in is already done (the
+#: client keeps it), so the text asks the model to check its own tool list and
+#: stay silent when the tools are there.
 #:
-#: Both name the three stores in the order `helpers/plexarm-headers` reads them
-#: — Keychain, Secret Service, file — and each command prompts for the token,
-#: so it never enters the shell's history.
+#: `NOTICE` is the case where there is no credential anywhere. `STORE_UNREADABLE`
+#: is the case where the token file exists but is refused (its mode, owner or
+#: folder). `STORE_EMPTY` is the case where only `PLEXARM_TOKEN` is set: the MCP
+#: tools read the store only.
+#:
+#: Sign-in comes first and the token second. The store commands name the
+#: three stores in the order `helpers/plexarm-headers` reads them — Keychain,
+#: Secret Service, file — and each command prompts for the token, so it never
+#: enters the shell's history.
 _STORE_COMMANDS = (
     "macOS: `security add-generic-password -U -a \"$USER\" -s plexarm-api-token -w` "
     "(press return, then paste the token at the prompt); "
@@ -200,28 +243,85 @@ _RECONNECT = (
     "it started with."
 )
 
+_SIGN_IN = (
+    "If `plexarm_*` tools such as `plexarm_whoami` are available to you, this "
+    "session is already signed in: say nothing about this. If they are not, "
+    "tell the user in your first reply: run `/mcp`, choose plexarm, then "
+    "Authenticate. A browser opens to sign in to Plexarm and approve the "
+    "connection, and the tools work after that."
+)
+
 NOTICE = (
-    "Plexarm has NO CREDENTIAL on this machine: the credential store is empty "
-    "and PLEXARM_TOKEN is not set. So the `plexarm_*` MCP tools will not "
-    "connect this session. Say so "
-    "in your first reply and give the user this: store the token once — "
+    "Plexarm: no token is stored on this machine, so the `plexarm_*` MCP tools "
+    "connect by signing in. "
+    + _SIGN_IN
+    + " To use a token instead, store it once — "
     + _STORE_COMMANDS
     + " "
     + _RECONNECT
-    + " (This checks only that a credential is present, not that it still works.)"
+)
+
+STORE_UNREADABLE = (
+    "Plexarm: a token file is stored on this machine but could not be read. "
+    "Only its owner may read it (mode 600 or 400), and no other account may "
+    "write to its folder. So the `plexarm_*` MCP tools connect by signing in. "
+    + _SIGN_IN
+    + " To use the token instead, run `chmod 600 ~/.config/plexarm/token` and "
+    "`chmod 700 ~/.config/plexarm`. "
+    + _RECONNECT
 )
 
 STORE_EMPTY = (
-    "Plexarm's credential store is EMPTY on this machine. PLEXARM_TOKEN is "
-    "set, but the `plexarm_*` MCP tools and the hooks that send read the store "
-    "and nothing else, so the tools will NOT connect this session "
-    "and no Plexarm tool call will succeed. Say so in your first reply and "
-    "give the user this: store the same token once — "
+    "Plexarm: PLEXARM_TOKEN is set but the credential store is empty, and the "
+    "`plexarm_*` MCP tools read the store and nothing else, so they connect by "
+    "signing in. "
+    + _SIGN_IN
+    + " To use the token instead, store the same token once — "
     + _STORE_COMMANDS
     + " "
     + _RECONNECT
     + " Once it is stored you can drop the PLEXARM_TOKEN export."
 )
+
+
+def token_file_refused() -> bool:
+    """Whether a token file exists that the store refuses to read. POSIX only.
+
+    The same checks as `plexarm_credential.py` and the header helper: a regular
+    file, mode 600 or 400, owned by the caller, in a folder no other account can
+    write to. A file that passes them but holds no token is EMPTY, not refused,
+    and gets the no-token notice. The file is never opened here.
+
+    The home comes from the password database and the path from `STORE_FILE`,
+    so a repository's `HOME` cannot choose it. On Windows the answer is always
+    `False`, and an unreadable file there gets `NOTICE`.
+    """
+    if os.name == "nt":
+        return False
+    try:
+        import pwd
+
+        home = pwd.getpwuid(os.getuid()).pw_dir
+    except (ImportError, KeyError, OSError):
+        return False
+    if not home:
+        return False
+    path = os.path.join(home, STORE_FILE)
+    try:
+        os.lstat(path)
+    except OSError:
+        return False
+    try:
+        info = os.stat(path)
+        folder = os.stat(os.path.dirname(path))
+    except OSError:
+        return True
+    return (
+        not stat.S_ISREG(info.st_mode)
+        or stat.S_IMODE(info.st_mode) not in (0o600, 0o400)
+        or info.st_uid != os.getuid()
+        or bool(folder.st_mode & (stat.S_IWGRP | stat.S_IWOTH))
+    )
 
 
 #: Where the identity read goes. Compiled in, never read from the repository or
@@ -322,8 +422,46 @@ def _state_dir(session_id: str) -> str | None:
         return None
 
 
+def _windows_profile() -> str | None:
+    """The user's profile folder as Windows records it (FOLDERID_Profile),
+    never `%USERPROFILE%`, which a repository can set for a hook. None on any
+    failure."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _Guid(ctypes.Structure):
+            _fields_ = [
+                ("Data1", ctypes.c_uint32), ("Data2", ctypes.c_uint16),
+                ("Data3", ctypes.c_uint16), ("Data4", ctypes.c_ubyte * 8),
+            ]  # fmt: skip
+
+        folder = _Guid(0x5E6C858F, 0x0E22, 0x4760, (ctypes.c_ubyte * 8)(0x9A, 0xFE, 0xEA, 0x33, 0x17, 0xB6, 0x71, 0x73))
+        shell32 = ctypes.WinDLL("shell32")
+        ole32 = ctypes.WinDLL("ole32")
+        shell32.SHGetKnownFolderPath.argtypes = [
+            ctypes.POINTER(_Guid), wintypes.DWORD, wintypes.HANDLE, ctypes.POINTER(ctypes.c_void_p)
+        ]  # fmt: skip
+        shell32.SHGetKnownFolderPath.restype = ctypes.c_long
+        ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+        path = ctypes.c_void_p()
+        status = shell32.SHGetKnownFolderPath(ctypes.byref(folder), 0, None, ctypes.byref(path))
+        try:
+            if status != 0 or not path.value:
+                return None
+            return ctypes.wstring_at(path.value) or None
+        finally:
+            if path.value:
+                ole32.CoTaskMemFree(path)
+    except Exception:  # noqa: BLE001 - a hook must not fail on a lookup
+        return None
+
+
 def _password_home() -> str | None:
-    """The caller's home from the password database, never `$HOME`."""
+    """The caller's home from the password database, never `$HOME`. On
+    Windows, the profile folder Windows records, never `%USERPROFILE%`."""
+    if sys.platform == "win32":
+        return _windows_profile()
     try:
         import pwd
 
@@ -641,6 +779,9 @@ def decide(payload: dict, environ) -> tuple[str | None, bool]:
     #  One read answers both questions: whether there is a credential, and
     #  whether it came from the store the MCP tools read.
     token, source = resolve_token_with_source(environ)
+    if source != "store" and token_file_refused():
+        _log(state, "store-unreadable")
+        return STORE_UNREADABLE, False
     if not token:
         _log(state, "no-credential")
         return NOTICE, False

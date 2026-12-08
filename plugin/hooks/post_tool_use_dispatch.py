@@ -67,8 +67,35 @@ except BaseException:  # noqa: BLE001 - a hook must not fail on its own imports
     STORE_SERVICE = "plexarm-api-token"
     STORE_FILE = ".config/plexarm/token"
     STORE_TIMEOUT_SECONDS = 3.0
+    _FALLBACK_STORE = {"read": True}
 
     def store_token():  # type: ignore[misc]
+        _FALLBACK_STORE["read"] = True
+        if os.name == "nt":
+            # The helper the MCP tools use, by fixed paths; see plexarm_credential.
+            helper = os.path.join(
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "helpers", "plexarm-headers.ps1"
+            )
+            try:
+                completed = _subprocess.run(  # noqa: S603 - absolute path, no shell
+                    [
+                        "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+                        "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                        "-File", helper, "-TokenOnly",
+                    ],  # fmt: skip
+                    capture_output=True,
+                    text=True,
+                    timeout=8.0,
+                    env={"SystemRoot": "C:\\Windows"},
+                    stdin=_subprocess.DEVNULL,
+                    check=False,
+                )
+            except (OSError, _subprocess.SubprocessError):
+                completed = None
+            if completed is None or completed.returncode != 0:
+                _FALLBACK_STORE["read"] = False
+                return None
+            return completed.stdout.strip() or None
         command = None
         if os.path.exists("/usr/bin/security"):
             command = ["/usr/bin/security", "find-generic-password", "-s", STORE_SERVICE, "-w"]
@@ -81,7 +108,10 @@ except BaseException:  # noqa: BLE001 - a hook must not fail on its own imports
                     capture_output=True,
                     text=True,
                     timeout=STORE_TIMEOUT_SECONDS,
-                    env={"PATH": "/usr/bin:/bin"},
+                    env={
+                        "PATH": "/usr/bin:/bin",
+                        "DBUS_SESSION_BUS_ADDRESS": f"unix:path=/run/user/{os.getuid()}/bus",
+                    },
                     stdin=_subprocess.DEVNULL,
                     check=False,
                 )
@@ -94,8 +124,10 @@ except BaseException:  # noqa: BLE001 - a hook must not fail on its own imports
 
             home = pwd.getpwuid(os.getuid()).pw_dir
         except (ImportError, KeyError, OSError):
-            return None
+            home = None
         if not home:
+            if command is None:
+                _FALLBACK_STORE["read"] = False
             return None
         path = os.path.join(home, STORE_FILE)
         try:
@@ -112,6 +144,9 @@ except BaseException:  # noqa: BLE001 - a hook must not fail on its own imports
                 return handle.read().strip() or None
         except OSError:
             return None
+
+    def store_was_read():  # type: ignore[misc]
+        return _FALLBACK_STORE["read"]
 
     def resolve_token_with_source(environ):  # type: ignore[misc]
         value = store_token()
