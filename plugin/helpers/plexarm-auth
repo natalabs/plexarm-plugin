@@ -1,0 +1,949 @@
+#!/bin/sh
+# Plexarm — the plugin's sign-in on macOS and Linux.
+# Stores the sign-in and renews it, calling Plexarm (/token, /revoke,
+# /records/identity). The header helper and the hooks ask it for a credential.
+#
+# Usage: /bin/sh plexarm-auth access [--rejected <16 hex> | --validate | --cached]
+#        | redeem | whoami | status | has-token | sign-out | remove-token
+# Each command prints one line and exits 0. A usage error exits 64. --cached makes
+# no request and takes no lock.
+#
+# The sign-in is kept in the first store present:
+#   macOS   Keychain, generic password, service plexarm-oauth-grant
+#   Linux   Secret Service (secret-tool), attribute service=plexarm-oauth-grant
+#   else    $HOME/.config/plexarm/grant, mode 600
+# A stored token (service plexarm-api-token, or the file
+# $HOME/.config/plexarm/token) is used only when no sign-in is kept.
+# The lock is the empty file $HOME/.config/plexarm/refresh.lock.
+# Secrets reach other programs on standard input, not as arguments. It takes no
+# credential and no address from the environment. The home folder comes from the
+# password database, or from HOME in a Windows shell.
+PATH=/usr/bin:/bin; export PATH
+unset BASH_ENV ENV CDPATH
+# Space, tab, newline — written literally.
+IFS=' 	
+'
+case "${1-}" in
+  __clean) shift ;;
+  *) exec /usr/bin/env -i HOME="${HOME-}" /bin/sh "$0" __clean "$@" ;;
+esac
+set -u
+umask 077
+self=$0
+# Runs from /, not from the folder it was started in.
+cd / || exit 64
+NL='
+'
+
+# Fixed in this file.
+API_ORIGIN=https://api.plexarm.com
+CLIENT_ID=https://plexarm.com/oauth/plugin-client.json
+GRANT_SERVICE=plexarm-oauth-grant
+TOKEN_SERVICE=plexarm-api-token
+GRANT_FILE_SUFFIX=/.config/plexarm/grant
+TOKEN_FILE_SUFFIX=/.config/plexarm/token
+LOCK_FILE_SUFFIX=/.config/plexarm/refresh.lock
+TOKEN_URL=$API_ORIGIN/token
+REVOKE_URL=$API_ORIGIN/revoke
+IDENTITY_URL=$API_ORIGIN/records/identity
+RESOURCE=$API_ORIGIN/mcp
+# Renew once fewer than this many seconds of the access token are left.
+REFRESH_MARGIN=300
+# Seconds one run may spend. A renewal does not start with less than REFRESH_NEEDS left.
+BUDGET=7
+REFRESH_NEEDS=4
+# A store command still running after this many seconds is stopped.
+STORE_CAP=3
+# A /token request ends this many seconds before the run's deadline.
+REFRESH_WRITE_RESERVE=1
+REDEEM_DEADLINE=12
+REDEEM_EXCHANGE_MAX=8
+REDEEM_WRITE_RESERVE=3
+# A key refused within YOUNG_KEY_WINDOW seconds of being issued is not renewed (its age comes from ACCESS_TTL).
+ACCESS_TTL=3600
+YOUNG_KEY_WINDOW=600
+
+note() { printf 'plexarm: %s\n' "$1" >&2; }
+
+# Prints the one line of output, then exits.
+say() { printf '%s\n' "$1"; exit 0; }
+
+usage() { note "usage: plexarm-auth access|redeem|whoami|status|has-token|sign-out|remove-token"; exit 64; }
+
+os=$(/usr/bin/uname -s 2>/dev/null) || os=$(/bin/uname -s 2>/dev/null) || os=
+windows_shell=
+case "$os" in
+  MINGW*|MSYS*|CYGWIN*) windows_shell=1 ;;
+esac
+
+# The home directory comes from the password database, not the environment.
+pw_home=
+me_name=$(/usr/bin/id -un 2>/dev/null) || me_name=
+case "$me_name" in
+  ''|*[!A-Za-z0-9._-]*) ;;
+  *) eval "pw_home=~$me_name" ;;
+esac
+case "$pw_home" in
+  /*) HOME=$pw_home; export HOME ;;
+  *) [ -n "$windows_shell" ] || HOME= ;;
+esac
+me_uid=$(/usr/bin/id -u 2>/dev/null) || me_uid=
+case "$me_name" in
+  ''|*[!A-Za-z0-9._-]*) account_name=plexarm ;;
+  *) account_name=$me_name ;;
+esac
+
+tick() { _now=$(/bin/date +%s); }
+tick
+deadline=$((_now + BUDGET))
+seconds_left() { tick; _left=$((deadline - _now)); }
+
+# capped <seconds> <absolute program> [args…]: runs it and stops it after <seconds>.
+capped() {
+  _cap=$1; shift
+  { "$@" <&3 3<&- & } 3<&0
+  _cap_pid=$!
+  # Keep the watchdog's sleep short: under flock(1) a longer one would keep the lock held.
+  (
+    _cap_ticks=$((_cap * 10))
+    while [ "$_cap_ticks" -gt 0 ]; do
+      kill -0 "$_cap_pid" 2>/dev/null || exit 0
+      /bin/sleep 0.1
+      _cap_ticks=$((_cap_ticks - 1))
+    done
+    kill -9 "$_cap_pid" 2>/dev/null
+  ) </dev/null >/dev/null 2>&1 &
+  _cap_dog=$!
+  wait "$_cap_pid"
+  _cap_rc=$?
+  kill "$_cap_dog" 2>/dev/null
+  return "$_cap_rc"
+}
+
+# Shape checks. A value that does not match is not sent or stored.
+b64url_of_length() {
+  case "$1" in *[!A-Za-z0-9_-]*|'') return 1 ;; esac
+  [ ${#1} -eq "$2" ]
+}
+is_access() { case "$1" in plxa_*) b64url_of_length "${1#plxa_}" 43 ;; *) return 1 ;; esac; }
+is_refresh() { case "$1" in plxr_*) b64url_of_length "${1#plxr_}" 66 ;; *) return 1 ;; esac; }
+is_code() { case "$1" in plxc_*) b64url_of_length "${1#plxc_}" 43 ;; *) return 1 ;; esac; }
+is_number() { case "$1" in ''|*[!0-9]*|0?*) return 1 ;; esac; [ ${#1} -le 12 ]; }
+is_token() { case "$1" in ''|*[!A-Za-z0-9_.~-]*) return 1 ;; esac; }
+is_hex16() { case "$1" in ''|*[!0-9a-f]*) return 1 ;; esac; [ ${#1} -eq 16 ]; }
+
+# hash16 <value>: sets _h to the first 16 hex characters of sha256 over it.
+hash16() {
+  _h=
+  if [ -x /sbin/sha256 ]; then
+    _h=$(printf '%s' "$1" | /sbin/sha256 2>/dev/null) || _h=
+  elif [ -x /usr/bin/sha256sum ]; then
+    _h=$(printf '%s' "$1" | /usr/bin/sha256sum 2>/dev/null) || _h=
+  elif [ -x /usr/bin/shasum ]; then
+    _h=$(printf '%s' "$1" | /usr/bin/shasum -a 256 2>/dev/null) || _h=
+  fi
+  _h=${_h%% *}
+  case "$_h" in ''|*[!0-9a-f]*) _h=; return 0 ;; esac
+  if [ ${#_h} -eq 64 ]; then _h=${_h%????????????????????????????????????????????????}; else _h=; fi
+}
+
+# form_encode <value>: sets _fe, for our fixed values and a loopback address.
+form_encode() {
+  _fe=$(printf '%s' "$1" | /usr/bin/sed 's/%/%25/g; s/:/%3A/g; s/\//%2F/g; s/?/%3F/g; s/=/%3D/g; s/&/%26/g') || _fe=
+}
+
+# Folder and file checks.
+# BSD stat (macOS) and GNU stat read `-f` differently: on macOS and the BSDs only
+# the BSD form runs, elsewhere the GNU form runs first.
+mode_of() {
+  case "$os" in
+    Darwin|*BSD) _mode=$(/usr/bin/stat -f '%Lp' "$1" 2>/dev/null) || _mode= ;;
+    *) _mode=$(/usr/bin/stat -c '%a' "$1" 2>/dev/null) || _mode=$(/bin/stat -c '%a' "$1" 2>/dev/null) ||
+         _mode=$(/usr/bin/stat -f '%Lp' "$1" 2>/dev/null) || _mode= ;;
+  esac
+}
+owner_of() {
+  case "$os" in
+    Darwin|*BSD) _owner=$(/usr/bin/stat -f '%u' "$1" 2>/dev/null) || _owner= ;;
+    *) _owner=$(/usr/bin/stat -c '%u' "$1" 2>/dev/null) || _owner=$(/bin/stat -c '%u' "$1" 2>/dev/null) ||
+         _owner=$(/usr/bin/stat -f '%u' "$1" 2>/dev/null) || _owner= ;;
+  esac
+}
+
+# dir_ok <folder>: a real folder, owned by this account, writable by nobody else.
+dir_ok() {
+  if [ ! -d "$1" ] || [ -L "$1" ]; then note "$1 is not a folder."; return 1; fi
+  mode_of "$1"
+  case "$_mode" in
+    ''|*[2367]|*[2367]?) note "$1 can be written by other accounts. Run: chmod 700 $1"; return 1 ;;
+  esac
+  [ -n "$windows_shell" ] && return 0
+  owner_of "$1"
+  if [ -z "$_owner" ] || [ "$_owner" != "$me_uid" ]; then
+    note "$1 is owned by uid ${_owner:-unknown}, not by uid ${me_uid:-unknown}."
+    return 1
+  fi
+}
+
+# file_ok <file>: a regular file, mode 600 or 400, owned by this account, in a folder that passes dir_ok.
+file_ok() {
+  dir_ok "${1%/*}" || return 1
+  if [ -L "$1" ] || [ ! -f "$1" ]; then note "$1 is not a regular file."; return 1; fi
+  mode_of "$1"
+  case "$_mode" in
+    600|400|0600|0400) ;;
+    *) note "$1 has mode ${_mode:-unknown}; only 600 or 400 are accepted. Run: chmod 600 $1"; return 1 ;;
+  esac
+  [ -n "$windows_shell" ] && return 0
+  owner_of "$1"
+  if [ -z "$_owner" ] || [ -z "$me_uid" ] || [ "$_owner" != "$me_uid" ]; then
+    note "$1 is owned by uid ${_owner:-unknown}, not by uid ${me_uid:-unknown}. Refusing to read another account's credential."
+    return 1
+  fi
+}
+
+secret_service_usable() {
+  [ -x /usr/bin/secret-tool ] && [ -n "$me_uid" ] && [ -S "/run/user/$me_uid/bus" ] || return 1
+  DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$me_uid/bus; export DBUS_SESSION_BUS_ADDRESS
+}
+
+# One store at a time. Each sets item_value and item_kind (found | absent | unreadable).
+read_keychain() {
+  item_value=; item_kind=absent
+  [ -x /usr/bin/security ] || return 0
+  # The sign-in item is found by service and account; the token item by service alone.
+  if [ "$1" = "$GRANT_SERVICE" ]; then
+    item_value=$(capped "$STORE_CAP" /usr/bin/security find-generic-password -a "$account_name" -s "$1" -w 2>/dev/null </dev/null)
+  else
+    item_value=$(capped "$STORE_CAP" /usr/bin/security find-generic-password -s "$1" -w 2>/dev/null </dev/null)
+  fi
+  _rc=$?
+  case "$_rc" in
+    0) item_value=$(printf '%s' "$item_value" | /usr/bin/tr -d '\r\n'); item_kind=found ;;
+    44) item_value= ;;
+    *) item_value=; item_kind=unreadable; note "the Keychain did not answer (status $_rc). If it is locked, unlock it." ;;
+  esac
+}
+
+read_secret() {
+  item_value=; item_kind=absent; item_locked=
+  secret_service_usable || return 0
+  item_value=$(capped "$STORE_CAP" /usr/bin/secret-tool lookup service "$1" 2>/dev/null </dev/null)
+  _rc=$?
+  if [ "$_rc" -ge 128 ]; then
+    item_value=; item_kind=unreadable; note "the Secret Service did not answer. If the keyring is locked, unlock it."; return 0
+  fi
+  item_value=$(printf '%s' "$item_value" | /usr/bin/tr -d '\r\n')
+  if [ "$_rc" -eq 0 ] && [ -n "$item_value" ]; then item_kind=found; return 0; fi
+  item_value=
+  # Without an unlock prompter, a locked keyring answers like a missing item. If
+  # `secret-tool search` lists the item, report it unreadable.
+  _listed=$(capped "$STORE_CAP" /usr/bin/secret-tool search service "$1" 2>/dev/null </dev/null | /usr/bin/sed -n "s/^\[\(\/[^]]*\)\]\$/\1/p")
+  case "$_listed" in
+    /*)
+      item_kind=unreadable; item_locked=1
+      note "the login keyring is locked, so the stored Plexarm credential cannot be read. Unlock the keyring, then try again." ;;
+  esac
+  _listed=
+}
+
+read_file() {
+  item_value=; item_kind=absent; item_untrusted=
+  [ -n "${HOME-}" ] || return 0
+  _file=$HOME$1
+  [ -e "$_file" ] || [ -L "$_file" ] || return 0
+  if ! file_ok "$_file"; then item_kind=unreadable; item_untrusted=1; return 0; fi
+  item_value=$(/bin/cat "$_file" 2>/dev/null) || item_value=
+  item_value=$(printf '%s' "$item_value" | /usr/bin/tr -d '\r\n')
+  if [ -n "$item_value" ]; then item_kind=found; else item_kind=unreadable; note "$_file is empty."; fi
+}
+
+# read_item <service> <file suffix>: the first store that has it. Sets item_where.
+read_item() {
+  item_where=
+  read_keychain "$1"
+  case "$item_kind" in found) item_where=keychain; return 0 ;; unreadable) return 0 ;; esac
+  read_secret "$1"
+  case "$item_kind" in found) item_where=secret; return 0 ;; unreadable) return 0 ;; esac
+  read_file "$2"
+  [ "$item_kind" = found ] && item_where=file
+  return 0
+}
+
+# delete_item <service> <file suffix>: removes it from every store (at most 5 Keychain entries).
+delete_item() {
+  if [ -x /usr/bin/security ]; then
+    if [ "$1" = "$GRANT_SERVICE" ]; then
+      capped "$STORE_CAP" /usr/bin/security delete-generic-password -a "$account_name" -s "$1" </dev/null >/dev/null 2>&1
+    else
+      _n=0
+      while [ "$_n" -lt 5 ] && capped "$STORE_CAP" /usr/bin/security delete-generic-password -s "$1" </dev/null >/dev/null 2>&1; do
+        _n=$((_n + 1))
+      done
+    fi
+  fi
+  if secret_service_usable; then
+    capped "$STORE_CAP" /usr/bin/secret-tool clear service "$1" </dev/null >/dev/null 2>&1
+  fi
+  if [ -n "${HOME-}" ] && { [ -e "$HOME$2" ] || [ -L "$HOME$2" ]; }; then
+    /bin/rm -f "$HOME$2" 2>/dev/null
+  fi
+  return 0
+}
+
+# The sign-in item: one line, versioned in its first field.
+#   plexarm-grant/1 state=live client=<id> access=plxa_… access_exp=<epoch>
+#     refresh=plxr_… connected=<epoch> pending_revoke=<plxr_…|->
+# state=ended keeps no secret: access=- refresh=- pending_revoke=-.
+read_grant() {
+  g_state=; g_access=; g_exp=; g_refresh=; g_connected=; g_pending=; g_where=; g_locked=; g_untrusted=
+  item_locked=; item_untrusted=
+  read_item "$GRANT_SERVICE" "$GRANT_FILE_SUFFIX"
+  g_locked=$item_locked; g_untrusted=$item_untrusted
+  case "$item_kind" in
+    absent) g_state=absent; return 0 ;;
+    unreadable) g_state=unreadable; return 0 ;;
+  esac
+  g_where=$item_where
+  if ! parse_grant "$item_value"; then
+    g_state=unreadable
+    note "the stored sign-in is in a format this plugin version cannot read. Update the plugin, or run /plexarm:connect."
+  fi
+  item_value=
+}
+
+parse_grant() {
+  _ps=; _pc=; _pa=; _pe=; _pr=; _pn=; _pp=
+  set -f
+  # shellcheck disable=SC2086
+  set -- $1
+  set +f
+  [ "${1-}" = plexarm-grant/1 ] || return 1
+  shift
+  [ $# -eq 7 ] || return 1
+  for _field in "$@"; do
+    case "$_field" in
+      state=*) _ps=${_field#state=} ;;
+      client=*) _pc=${_field#client=} ;;
+      access=*) _pa=${_field#access=} ;;
+      access_exp=*) _pe=${_field#access_exp=} ;;
+      refresh=*) _pr=${_field#refresh=} ;;
+      connected=*) _pn=${_field#connected=} ;;
+      pending_revoke=*) _pp=${_field#pending_revoke=} ;;
+      *) return 1 ;;
+    esac
+  done
+  [ "$_pc" = "$CLIENT_ID" ] || return 1
+  is_number "$_pe" && is_number "$_pn" || return 1
+  case "$_ps" in
+    live)
+      is_access "$_pa" && is_refresh "$_pr" || return 1
+      [ "$_pp" = - ] || is_refresh "$_pp" || return 1 ;;
+    ended)
+      [ "$_pa" = - ] && [ "$_pr" = - ] && [ "$_pp" = - ] || return 1 ;;
+    *) return 1 ;;
+  esac
+  g_state=$_ps; g_access=$_pa; g_exp=$_pe; g_refresh=$_pr; g_connected=$_pn; g_pending=$_pp
+}
+
+grant_line() {
+  _gl="plexarm-grant/1 state=$1 client=$CLIENT_ID access=$2 access_exp=$3 refresh=$4 connected=$5 pending_revoke=$6"
+}
+
+# write_grant <line> <keychain|secret|file|new>: stores it and reads it back from the same store.
+write_grant() {
+  written_where=$2
+  if [ "$written_where" = new ]; then
+    if [ -x /usr/bin/security ]; then written_where=keychain
+    elif secret_service_usable; then written_where=secret
+    else written_where=file
+    fi
+  fi
+  case "$written_where" in
+    keychain)
+      # `security -i` reads a limited line length; a longer line is refused here.
+      _kc_line="add-generic-password -U -a \"$account_name\" -s $GRANT_SERVICE -w \"$1\""
+      if [ ${#_kc_line} -ge 4000 ]; then
+        _kc_line=; note "the sign-in is too long for the Keychain's line reader; nothing was written."; return 1
+      fi
+      _kc_line=
+      if ! printf 'add-generic-password -U -a "%s" -s %s -w "%s"\n' "$account_name" "$GRANT_SERVICE" "$1" | capped "$STORE_CAP" /usr/bin/security -i >/dev/null 2>&1; then
+        note "the Keychain refused the write."; return 1
+      fi
+      read_keychain "$GRANT_SERVICE" ;;
+    secret)
+      # A refused write fails; the sign-in does not fall back to a file.
+      if ! printf '%s' "$1" | capped "$STORE_CAP" /usr/bin/secret-tool store --label="Plexarm plugin sign-in" service "$GRANT_SERVICE" >/dev/null 2>&1; then
+        note "the Secret Service refused the write. If the keyring is locked, unlock it."; return 1
+      fi
+      read_secret "$GRANT_SERVICE" ;;
+    file)
+      write_grant_file "$1" || return 1
+      read_file "$GRANT_FILE_SUFFIX" ;;
+    *) return 1 ;;
+  esac
+  if [ "$item_kind" != found ] || [ "$item_value" != "$1" ]; then
+    item_value=
+    note "the sign-in was written but did not read back."
+    return 1
+  fi
+  item_value=
+}
+
+write_grant_file() {
+  [ -n "${HOME-}" ] || return 1
+  _gf=$HOME$GRANT_FILE_SUFFIX
+  _gd=${_gf%/*}
+  [ -d "$_gd" ] || /bin/mkdir -p "$_gd" 2>/dev/null
+  dir_ok "$_gd" || return 1
+  if [ -L "$_gf" ] || { [ -e "$_gf" ] && [ ! -f "$_gf" ]; }; then
+    note "$_gf is not a regular file; remove it."; return 1
+  fi
+  _gt=$_gd/grant.tmp.$$
+  /bin/rm -f "$_gt" 2>/dev/null
+  # Created with mode 600, and refused if it already exists.
+  if ! ( set -C; printf '%s\n' "$1" > "$_gt" ) 2>/dev/null; then
+    /bin/rm -f "$_gt" 2>/dev/null; note "could not write in $_gd."; return 1
+  fi
+  if ! /bin/mv -f "$_gt" "$_gf" 2>/dev/null; then
+    /bin/rm -f "$_gt" 2>/dev/null; note "could not write $_gf."; return 1
+  fi
+}
+
+# delete_grant_elsewhere <where>: the sign-in is removed from every other store.
+delete_grant_elsewhere() {
+  if [ "$1" != keychain ] && [ -x /usr/bin/security ]; then
+    capped "$STORE_CAP" /usr/bin/security delete-generic-password -a "$account_name" -s "$GRANT_SERVICE" </dev/null >/dev/null 2>&1
+  fi
+  if [ "$1" != secret ] && secret_service_usable; then
+    capped "$STORE_CAP" /usr/bin/secret-tool clear service "$GRANT_SERVICE" </dev/null >/dev/null 2>&1
+  fi
+  if [ "$1" != file ] && [ -n "${HOME-}" ] && [ -f "$HOME$GRANT_FILE_SUFFIX" ]; then
+    /bin/rm -f "$HOME$GRANT_FILE_SUFFIX" 2>/dev/null
+  fi
+  return 0
+}
+
+read_token() {
+  t_state=absent; t_value=
+  read_item "$TOKEN_SERVICE" "$TOKEN_FILE_SUFFIX"
+  case "$item_kind" in
+    absent) return 0 ;;
+    unreadable) t_state=unreadable; return 0 ;;
+  esac
+  if is_token "$item_value"; then
+    t_state=token; t_value=$item_value
+  else
+    t_state=unreadable
+    note "the stored Plexarm token contains characters a token never has. Store it again, without quotes or trailing text."
+  fi
+  item_value=
+}
+
+# http <max seconds> <connect seconds> <curl configuration>: sets h_rc, h_code and h_body.
+# The request is a curl configuration read from stdin. No .curlrc and no proxy is used.
+http() {
+  h_code=; h_body=
+  if [ ! -x /usr/bin/curl ]; then h_rc=127; note "/usr/bin/curl is missing."; return 0; fi
+  _hcfg="$3
+noproxy = \"*\"
+user-agent = \"plexarm-plugin-auth\"
+max-filesize = 65536
+write-out = \"\\n%{http_code}\""
+  _hcap=6
+  case "$1" in *.*) ;; *) [ "$1" -gt 4 ] && _hcap=$(($1 + 2)) ;; esac
+  _hout=$(printf '%s\n' "$_hcfg" | capped "$_hcap" /usr/bin/curl -q -sS --proto =https --tlsv1.2 --connect-timeout "$2" --max-time "$1" -K - 2>/dev/null)
+  h_rc=$?
+  _hcfg=
+  if [ "$h_rc" -ne 0 ]; then _hout=; return 0; fi
+  h_code=${_hout##*"$NL"}
+  case "$h_code" in
+    [1-5][0-9][0-9]) h_body=${_hout%"$NL"*} ;;
+    *) h_code=; h_rc=1000 ;;
+  esac
+  case "$_hout" in *"$NL"*) ;; *) h_body= ;; esac
+  _hout=
+}
+
+post_form() {
+  http "$3" 2 "url = \"$1\"
+request = \"POST\"
+header = \"Content-Type: application/x-www-form-urlencoded\"
+header = \"Accept: application/json\"
+data = \"$2\""
+}
+
+# never_sent: curl could not resolve or reach the host (exit 6 or 7). Only then is a refresh tried again.
+never_sent() { [ "$h_rc" -eq 6 ] || [ "$h_rc" -eq 7 ]; }
+
+parse_token_response() {
+  n_access=$(printf '%s' "$1" | /usr/bin/sed -n 's/.*"access_token"[ ]*:[ ]*"\([^"]*\)".*/\1/p') || n_access=
+  n_refresh=$(printf '%s' "$1" | /usr/bin/sed -n 's/.*"refresh_token"[ ]*:[ ]*"\([^"]*\)".*/\1/p') || n_refresh=
+  _ein=$(printf '%s' "$1" | /usr/bin/sed -n 's/.*"expires_in"[ ]*:[ ]*\([0-9][0-9]*\).*/\1/p') || _ein=
+  _ttype=$(printf '%s' "$1" | /usr/bin/sed -n 's/.*"token_type"[ ]*:[ ]*"\([^"]*\)".*/\1/p') || _ttype=
+  if ! is_access "$n_access" || ! is_refresh "$n_refresh" || ! is_number "$_ein" || [ "$_ttype" != Bearer ]; then
+    n_access=; n_refresh=
+    note "the sign-in server's answer was not in the expected shape."
+    return 1
+  fi
+  [ "$_ein" -ge 60 ] || _ein=60
+  [ "$_ein" -le 86400 ] || _ein=86400
+  tick
+  n_exp=$((_now + _ein))
+}
+
+token_error() {
+  t_error=$(printf '%s' "$1" | /usr/bin/sed -n 's/.*"error"[ ]*:[ ]*"\([a-z_]*\)".*/\1/p') || t_error=
+}
+
+revoke() {
+  is_refresh "$1" || return 1
+  form_encode "$CLIENT_ID"
+  post_form "$REVOKE_URL" "token=$1&token_type_hint=refresh_token&client_id=$_fe" 3
+  [ "$h_code" = 200 ]
+}
+
+# identity <bearer> <max seconds>: sets i_status (200 | 401 | other | none), i_account and i_person.
+identity() {
+  i_account=; i_person=
+  http "$2" "$2" "url = \"$IDENTITY_URL\"
+header = \"Authorization: Bearer $1\"
+header = \"Accept: application/json\""
+  case "$h_code" in
+    200)
+      i_account=$(printf '%s' "$h_body" | /usr/bin/sed -n 's/.*"account"[ ]*:[ ]*"\([A-Za-z0-9_.-]*\)".*/\1/p') || i_account=
+      i_person=$(printf '%s' "$h_body" | /usr/bin/sed -n 's/.*"person"[ ]*:[ ]*"\([A-Za-z0-9_.-]*\)".*/\1/p') || i_person=
+      if [ -n "$i_account" ] && [ -n "$i_person" ]; then i_status=200; else i_status=other; fi ;;
+    401) i_status=401 ;;
+    '') i_status=none ;;
+    *) i_status=other ;;
+  esac
+  h_body=
+}
+
+# The lock: one per account per machine, flock(1) on Linux or lockf(1) on macOS. The
+# locked command runs as a child of the lock program. lock_run <wait seconds> <command>
+# [args] prints its one line, or nothing if the lock was not had in time. It returns 2
+# when the lock's folder fails dir_ok and 3 when no lock program exists.
+lock_run() {
+  [ -n "${HOME-}" ] || { note "no home folder, so no lock."; return 3; }
+  _lf=$HOME$LOCK_FILE_SUFFIX
+  _ld=${_lf%/*}
+  [ -d "$_ld" ] || /bin/mkdir -p "$_ld" 2>/dev/null
+  dir_ok "$_ld" || return 2
+  if [ -L "$_lf" ]; then note "$_lf is a link; remove it."; return 2; fi
+  _lw=$1; shift
+  [ "$_lw" -ge 1 ] || _lw=1
+  # The lock program's own messages are dropped. The locked run gets this
+  # run's stderr as fd 4.
+  if [ -x /usr/bin/flock ]; then
+    /usr/bin/flock -w "$_lw" "$_lf" /bin/sh "$self" __clean "$@" 4>&2 2>/dev/null
+  elif [ -x /bin/flock ]; then
+    /bin/flock -w "$_lw" "$_lf" /bin/sh "$self" __clean "$@" 4>&2 2>/dev/null
+  elif [ -x /usr/bin/lockf ]; then
+    /usr/bin/lockf -k -t "$_lw" "$_lf" /bin/sh "$self" __clean "$@" 4>&2 2>/dev/null
+  else
+    note "neither flock nor lockf is installed."
+    return 3
+  fi
+  return 0
+}
+
+# lock_is_held: succeeds while another process holds the lock.
+lock_is_held() {
+  [ -n "${HOME-}" ] || return 1
+  _lf=$HOME$LOCK_FILE_SUFFIX
+  [ -f "$_lf" ] && [ ! -L "$_lf" ] || return 1
+  if [ -x /usr/bin/flock ]; then
+    /usr/bin/flock -n "$_lf" /usr/bin/true 2>/dev/null && return 1
+  elif [ -x /bin/flock ]; then
+    /bin/flock -n "$_lf" /bin/true 2>/dev/null && return 1
+  elif [ -x /usr/bin/lockf ]; then
+    /usr/bin/lockf -k -t 0 "$_lf" /usr/bin/true 2>/dev/null && return 1
+  else
+    return 1
+  fi
+  return 0
+}
+
+# answer_cached <rejected hash | ->: the cached token, unless it has expired or the server refused it.
+answer_cached() {
+  tick
+  if [ "$g_state" = live ] && [ "$g_exp" -gt "$_now" ]; then
+    hash16 "$g_access"
+    [ "$_h" != "$1" ] && say "oauth $g_access"
+  fi
+  say "none unavailable"
+}
+
+answer_not_live() {
+  case "$g_state" in
+    ended) say "none ended" ;;
+    unreadable) say "none unreadable" ;;
+  esac
+  read_token
+  case "$t_state" in
+    token) say "token $t_value" ;;
+    unreadable) say "none unreadable" ;;
+  esac
+  say "none absent"
+}
+
+fresh() {
+  tick
+  [ $((g_exp - _now)) -gt "$REFRESH_MARGIN" ] || return 1
+  [ "$1" = - ] && return 0
+  hash16 "$g_access"
+  [ "$_h" != "$1" ]
+}
+
+# On a Windows shell there is no sign-in. Only a stored token is read.
+windows_access() {
+  read_token
+  case "$t_state" in
+    token) say "token $t_value" ;;
+    unreadable) say "none unreadable" ;;
+  esac
+  say "none absent"
+}
+
+# access_with <oauth | id> <rejected hash | -> <yes | no>: the cached token if it is
+# fresh (checked with the server when the last argument is yes), else a renewal.
+access_with() {
+  _report=$1; _rejected=$2; _validate=$3
+  read_grant
+  [ "$g_state" = live ] || answer_not_live
+  if fresh "$_rejected"; then
+    [ "$_validate" = yes ] || say "oauth $g_access"
+    identity "$g_access" 1.5
+    case "$i_status" in
+      200) [ "$_report" = id ] && say "id $i_account $i_person"; say "oauth $g_access" ;;
+      401) hash16 "$g_access"; _rejected=${_h:--} ;;
+      *) say "oauth $g_access" ;;
+    esac
+  fi
+  refresh_under_lock "$_rejected"
+}
+
+refresh_under_lock() {
+  seconds_left
+  _wait=$((_left - REFRESH_NEEDS))
+  [ "$_wait" -ge 1 ] || answer_cached "$1"
+  [ "$_wait" -le 5 ] || _wait=5
+  _locked=$(lock_run "$_wait" __refresh "$deadline" "$1" </dev/null)
+  _lrc=$?
+  case "$_locked" in
+    "oauth "*|"none "*) say "$_locked" ;;
+  esac
+  _locked=
+  [ "$_lrc" -eq 2 ] && say "none unreadable"
+  # The lock was not had in time: read what the holder may have stored.
+  read_grant
+  [ "$g_state" = live ] && fresh "$1" && say "oauth $g_access"
+  answer_cached "$1"
+}
+
+cmd_access() {
+  case "${1-}" in
+    '') [ $# -eq 0 ] || usage; _mode=- ;;
+    --validate) [ $# -eq 1 ] || usage; _mode=validate ;;
+    --rejected) [ $# -eq 2 ] && is_hex16 "${2-}" || usage; _mode=$2 ;;
+    --cached) [ $# -eq 1 ] || usage; _mode=cached ;;
+    *) usage ;;
+  esac
+  [ -z "$windows_shell" ] || windows_access
+  case "$_mode" in
+    cached)
+      read_grant
+      [ "$g_state" = live ] || answer_not_live
+      tick
+      [ "$g_exp" -gt "$_now" ] && say "oauth $g_access"
+      say "none unavailable" ;;
+    validate) access_with oauth - yes ;;
+    *) access_with oauth "$_mode" no ;;
+  esac
+}
+
+# Runs under the lock: __refresh <deadline> <rejected | ->
+cmd_refresh() {
+  [ $# -eq 2 ] && is_number "$1" || usage
+  deadline=$1; _rejected=$2
+  [ "$_rejected" = - ] || is_hex16 "$_rejected" || usage
+  read_grant
+  [ "$g_state" = live ] || answer_not_live
+  # Another process may have refreshed while this one waited.
+  fresh "$_rejected" && say "oauth $g_access"
+  if [ "$_rejected" != - ]; then
+    hash16 "$g_access"
+    tick
+    if [ "$_h" = "$_rejected" ] && [ $((ACCESS_TTL - (g_exp - _now))) -lt "$YOUNG_KEY_WINDOW" ]; then
+      note "Plexarm refused a sign-in key it issued minutes ago; it is not renewed again for now."
+      say "none unavailable"
+    fi
+  fi
+  r1=$g_refresh
+  _conn=$g_connected
+  _pend=$g_pending
+  # Write the unchanged item back and read it back first. If that fails, nothing is sent.
+  grant_line live "$g_access" "$g_exp" "$r1" "$_conn" "$_pend"
+  if ! write_grant "$_gl" "$g_where"; then
+    note "the credential store did not take a write, so the sign-in is not renewed now."
+    answer_cached "$_rejected"
+  fi
+  form_encode "$CLIENT_ID"; _cid=$_fe
+  form_encode "$RESOURCE"; _res=$_fe
+  _tries=0
+  while :; do
+    seconds_left
+    [ "$_left" -ge "$REFRESH_NEEDS" ] || answer_cached "$_rejected"
+    _tries=$((_tries + 1))
+    post_form "$TOKEN_URL" "grant_type=refresh_token&refresh_token=$r1&client_id=$_cid&resource=$_res" $((_left - REFRESH_WRITE_RESERVE))
+    if [ -z "$h_code" ] && never_sent && [ "$_tries" -lt 2 ]; then continue; fi
+    break
+  done
+  case "$h_code" in
+    200) ;;
+    400)
+      token_error "$h_body"
+      h_body=
+      [ "$t_error" = invalid_grant ] || answer_cached "$_rejected"
+      # The server ended the sign-in. Mark it ended, if it is still the one sent.
+      read_grant
+      if [ "$g_state" = live ] && [ "$g_refresh" = "$r1" ]; then
+        grant_line ended - 0 - "$g_connected" -
+        write_grant "$_gl" "$g_where" || :
+        say "none ended"
+      fi
+      [ "$g_state" = live ] && fresh - && say "oauth $g_access"
+      answer_not_live ;;
+    # Any other answer, or none: the sign-in is kept.
+    *) h_body=; answer_cached "$_rejected" ;;
+  esac
+  parse_token_response "$h_body" || answer_cached "$_rejected"
+  h_body=
+  # The new pair is written only over the refresh token that was sent; otherwise it is discarded.
+  read_grant
+  if [ "$g_state" != live ] || [ "$g_refresh" != "$r1" ]; then
+    note "the sign-in changed during the refresh; this answer is discarded."
+    [ "$g_state" = live ] && fresh - && say "oauth $g_access"
+    say "none unavailable"
+  fi
+  grant_line live "$n_access" "$n_exp" "$n_refresh" "$_conn" "$_pend"
+  write_grant "$_gl" "$g_where" || say "oauth $n_access"
+  _store_where=$written_where
+  # A replaced sign-in whose end the server did not confirm is tried again now.
+  if [ "$_pend" != - ]; then
+    seconds_left
+    if [ "$_left" -ge "$REFRESH_NEEDS" ] && revoke "$_pend"; then
+      read_grant
+      if [ "$g_state" = live ] && [ "$g_refresh" = "$n_refresh" ]; then
+        grant_line live "$n_access" "$n_exp" "$n_refresh" "$_conn" -
+        write_grant "$_gl" "$_store_where" || :
+      fi
+    fi
+  fi
+  say "oauth $n_access"
+}
+
+# redeem: exchanges the code from /plexarm:connect, once.
+cmd_redeem() {
+  [ $# -eq 0 ] || usage
+  [ -z "$windows_shell" ] || say "none unavailable"
+  r_code=; r_verifier=; r_redirect=; r_extra=
+  IFS=' ' read -r r_code r_verifier r_redirect r_extra || :
+  is_code "$r_code" || usage
+  case "$r_verifier" in ''|*[!A-Za-z0-9._~-]*) usage ;; esac
+  [ ${#r_verifier} -ge 43 ] && [ ${#r_verifier} -le 128 ] || usage
+  case "$r_redirect" in http://127.0.0.1:[0-9]*/*) ;; *) usage ;; esac
+  _rest=${r_redirect#http://127.0.0.1:}
+  _port=${_rest%%/*}
+  case "$_port" in ''|*[!0-9]*) usage ;; esac
+  [ ${#_port} -le 5 ] || usage
+  case "$_rest" in *[!A-Za-z0-9/_.-]*) usage ;; esac
+  [ -z "$r_extra" ] || usage
+  _locked=$(printf '%s %s %s\n' "$r_code" "$r_verifier" "$r_redirect" | lock_run 5 __redeem)
+  _lrc=$?
+  r_code=; r_verifier=
+  case "$_locked" in ok|refused|unavailable|"none unreadable") say "$_locked" ;; esac
+  [ "$_lrc" -eq 2 ] && say "none unreadable"
+  say unavailable
+}
+
+cmd_redeem_locked() {
+  tick
+  deadline=$((_now + REDEEM_DEADLINE))
+  r_code=; r_verifier=; r_redirect=
+  IFS=' ' read -r r_code r_verifier r_redirect || :
+  is_code "$r_code" || say unavailable
+  read_grant
+  # A sign-in kept in a locked keyring is not replaced: the code is not exchanged.
+  [ -n "$g_locked" ] && say "none unreadable"
+  # Nor is a grant file that fails its checks.
+  [ -n "$g_untrusted" ] && say "none unreadable"
+  _old_refresh=-; _old_pending=-
+  if [ "$g_state" = live ]; then _old_refresh=$g_refresh; _old_pending=$g_pending; fi
+  form_encode "$CLIENT_ID"; _cid=$_fe
+  form_encode "$RESOURCE"; _res=$_fe
+  form_encode "$r_redirect"; _red=$_fe
+  seconds_left
+  _exchange=$((_left - REDEEM_WRITE_RESERVE))
+  [ "$_exchange" -le "$REDEEM_EXCHANGE_MAX" ] || _exchange=$REDEEM_EXCHANGE_MAX
+  [ "$_exchange" -ge 3 ] || _exchange=3
+  post_form "$TOKEN_URL" "grant_type=authorization_code&code=$r_code&redirect_uri=$_red&client_id=$_cid&code_verifier=$r_verifier&resource=$_res" "$_exchange"
+  r_code=; r_verifier=
+  case "$h_code" in
+    200) ;;
+    400) token_error "$h_body"; h_body=; [ "$t_error" = invalid_grant ] && say refused; say unavailable ;;
+    *) h_body=; say unavailable ;;
+  esac
+  parse_token_response "$h_body" || say unavailable
+  h_body=
+  tick
+  _connected=$_now
+  grant_line live "$n_access" "$n_exp" "$n_refresh" "$_connected" -
+  if ! write_grant "$_gl" new; then
+    # The new sign-in could not be kept, so Plexarm is asked once to end it.
+    revoke "$n_refresh" || :
+    say unavailable
+  fi
+  _store_where=$written_where
+  delete_grant_elsewhere "$_store_where"
+  # The replaced sign-in is ended on the server. If that is not confirmed, the next refresh tries again.
+  _carry=-
+  for _old in "$_old_refresh" "$_old_pending"; do
+    [ "$_old" = - ] && continue
+    seconds_left
+    if [ "$_left" -ge "$REFRESH_NEEDS" ] && revoke "$_old"; then continue; fi
+    [ "$_carry" = - ] && _carry=$_old
+  done
+  if [ "$_carry" != - ]; then
+    grant_line live "$n_access" "$n_exp" "$n_refresh" "$_connected" "$_carry"
+    write_grant "$_gl" "$_store_where" || :
+  fi
+  say ok
+}
+
+cmd_whoami() {
+  [ $# -eq 0 ] || usage
+  [ -z "$windows_shell" ] || say "none unavailable"
+  _line=$(/bin/sh "$self" __clean __access_id 2>/dev/null </dev/null)
+  _bearer=
+  case "$_line" in
+    "id "*) _line=${_line#id }; say "$_line" ;;
+    "oauth "*) _bearer=${_line#oauth } ;;
+    "token "*) _bearer=${_line#token } ;;
+    "none ended"|"none absent"|"none unreadable") say "$_line" ;;
+    *) say "none unavailable" ;;
+  esac
+  _line=
+  identity "$_bearer" 3
+  _bearer=
+  case "$i_status" in
+    200) say "$i_account $i_person" ;;
+    401) say "none rejected" ;;
+  esac
+  say "none unavailable"
+}
+
+cmd_status() {
+  [ $# -eq 0 ] || usage
+  [ -z "$windows_shell" ] || say "none unavailable"
+  read_grant
+  case "$g_state" in
+    live) say "live $g_connected" ;;
+    ended) say ended ;;
+    unreadable) say unreadable ;;
+  esac
+  read_token
+  case "$t_state" in
+    token) say token ;;
+    unreadable) say unreadable ;;
+  esac
+  say absent
+}
+
+cmd_has_token() {
+  [ $# -eq 0 ] || usage
+  [ -z "$windows_shell" ] || say "none unavailable"
+  read_item "$TOKEN_SERVICE" "$TOKEN_FILE_SUFFIX"
+  item_value=
+  [ "$item_kind" = absent ] && say no
+  say yes
+}
+
+cmd_sign_out() {
+  [ $# -eq 0 ] || usage
+  [ -z "$windows_shell" ] || say "none unavailable"
+  _locked=$(lock_run 5 __sign_out </dev/null)
+  _lrc=$?
+  case "$_locked" in
+    "signed_out revoked"|"signed_out unreachable"|absent|"none unreadable"|"none unavailable") say "$_locked" ;;
+  esac
+  [ "$_lrc" -eq 2 ] && say "none unreadable"
+  say "none unavailable"
+}
+
+cmd_sign_out_locked() {
+  tick
+  deadline=$((_now + 7))
+  read_grant
+  case "$g_state" in
+    absent) say absent ;;
+    unreadable) say "none unreadable" ;;
+  esac
+  _revoked=revoked
+  if [ "$g_state" = live ]; then
+    revoke "$g_refresh" || _revoked=unreachable
+    if [ "$g_pending" != - ]; then revoke "$g_pending" || :; fi
+  fi
+  g_access=; g_refresh=; g_pending=
+  # Removed from this computer whatever the server answered.
+  delete_item "$GRANT_SERVICE" "$GRANT_FILE_SUFFIX"
+  read_grant
+  if [ "$g_state" != absent ]; then
+    note "the sign-in could not be removed from this computer."
+    say "none unavailable"
+  fi
+  say "signed_out $_revoked"
+}
+
+cmd_remove_token() {
+  [ $# -eq 0 ] || usage
+  [ -z "$windows_shell" ] || say "none unavailable"
+  read_item "$TOKEN_SERVICE" "$TOKEN_FILE_SUFFIX"
+  item_value=
+  [ "$item_kind" = absent ] && say absent
+  delete_item "$TOKEN_SERVICE" "$TOKEN_FILE_SUFFIX"
+  read_item "$TOKEN_SERVICE" "$TOKEN_FILE_SUFFIX"
+  item_value=
+  [ "$item_kind" = absent ] && say removed
+  note "the token could not be removed from this computer."
+  say "none unavailable"
+}
+
+command=${1-}
+[ $# -gt 0 ] && shift
+case "$command" in
+  access) cmd_access "$@" ;;
+  redeem) cmd_redeem "$@" ;;
+  whoami) cmd_whoami "$@" ;;
+  status) cmd_status "$@" ;;
+  has-token) cmd_has_token "$@" ;;
+  sign-out) cmd_sign_out "$@" ;;
+  remove-token) cmd_remove_token "$@" ;;
+  __refresh|__redeem|__sign_out)
+    # The caller's stderr arrives as fd 4 (see lock_run); its notes reach the person.
+    if { true >&4; } 2>/dev/null; then exec 2>&4 4>&-; fi
+    [ -z "$windows_shell" ] || say "none unavailable"
+    lock_is_held || { note "$command runs only under the lock; use the public commands."; say "none unavailable"; }
+    # Ignore TERM and HUP while the locked command runs.
+    trap '' TERM HUP
+    case "$command" in
+      __refresh) cmd_refresh "$@" ;;
+      __redeem) cmd_redeem_locked "$@" ;;
+      __sign_out) cmd_sign_out_locked "$@" ;;
+    esac ;;
+  __access_id) [ -z "$windows_shell" ] || say "none unavailable"; access_with id - yes ;;
+  *) usage ;;
+esac
+say "none unavailable"

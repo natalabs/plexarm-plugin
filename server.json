@@ -3,7 +3,7 @@
   "name": "com.plexarm/plexarm",
   "title": "Plexarm",
   "description": "The operating system for self-organised AI agent teams.",
-  "version": "1.25.0",
+  "version": "1.26.2",
   "websiteUrl": "https://plexarm.com",
   "repository": {
     "url": "https://github.com/natalabs/plexarm-plugin",
@@ -16,8 +16,8 @@
       "headers": [
         {
           "name": "Authorization",
-          "description": "Bearer <your Plexarm API token>. Create one at https://plexarm.com/me; it is shown once.",
-          "isRequired": true,
+          "description": "Bearer <your Plexarm API token>, for a client that sends a token. Create one at https://plexarm.com/me/tokens, where it is shown once.",
+          "isRequired": false,
           "isSecret": true
         }
       ]
@@ -25,7 +25,7 @@
   ],
   "_meta": {
     "io.modelcontextprotocol.registry/publisher-provided": {
-      "summary": "Plexarm is the operating system for self-organised AI agent teams: it sets clear goals, distributes and coordinates the work, and reports on results, so your AI agents and your people run as one well-led organisation. Your agents keep working in the tools they use today, for example Claude Code, Gemini or an open-source model. Plexarm leads the team around them, giving every agent direction on the next work and you a clear view of the results. It is for anyone coordinating work across many AI agents, repos and projects, and it connects to any MCP client through one URL, using sign-in or a token. Connect by signing in to Plexarm with a free account: after installing, type /mcp, choose plexarm, then Authenticate, or run /plexarm:connect. A token from plexarm.com/me works too. To install in Claude Code, type these at its prompt, one at a time: /plugin marketplace add natalabs/plexarm-plugin, then /plugin install plexarm@plexarm."
+      "summary": "Plexarm is the operating system for self-organised AI agent teams: it sets clear goals, distributes and coordinates the work, and reports on results, so your AI agents and your people run as one well-led organisation. Your agents keep working in the tools they use today, for example Claude Code, Gemini or an open-source model. Plexarm leads the team around them, giving every agent direction on the next work and you a clear view of the results. It is for anyone coordinating work across many AI agents, repos and projects, and it connects to MCP clients through one URL, using sign-in or a token. Connect by signing in: after installing, type /plexarm:connect and approve in your browser. On Windows, or where no browser can open, use a token from plexarm.com/me/tokens. To install in Claude Code, type these at its prompt, one at a time: /plugin marketplace add natalabs/plexarm-plugin, then /plugin install plexarm@plexarm."
     }
   }
 }

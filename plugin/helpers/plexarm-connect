@@ -1,0 +1,17 @@
+#!/bin/sh
+# Plexarm — /plexarm:connect. Starts helpers/connect.py with the Python 3 that
+# hooks/python.sh finds. Without Python it prints one line saying so; the tools still
+# connect through Claude Code's own sign-in.
+PATH=/usr/bin:/bin; export PATH
+unset BASH_ENV ENV CDPATH
+here=${0%/*}
+root=${here%/*}
+
+# Ask python.sh to run a program that exits 7. Any other status means no Python.
+/bin/sh "$root/hooks/python.sh" -c 'raise SystemExit(7)' </dev/null
+if [ "$?" -ne 7 ]; then
+  echo "This computer has no Python 3, which the plugin's sign-in needs. The Plexarm tools can still connect through Claude Code's own sign-in: type /mcp, choose plexarm, then Authenticate."
+  exit 5
+fi
+
+exec /bin/sh "$root/hooks/python.sh" "$here/connect.py" "$@"

@@ -173,8 +173,7 @@ that may apply can be short. Give them what was exposed and whose, by category a
 your reading, and do not make that call yourself. Choosing which privacy professional or lawyer to
 consult is also theirs. When a change would collect or keep data you would not, or rely on a basis
 you doubt, say so plainly with what you would do instead, and let the human decide whether to go
-ahead. You do not certify compliance, and your view is not legal advice; a qualified person the
-human selects does the signing.
+ahead.
 
 ## Before you stop
 

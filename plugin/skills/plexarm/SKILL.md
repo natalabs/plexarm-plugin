@@ -12,13 +12,10 @@ task tracker you update afterwards.
 
 You are one of the people who writes it.
 
-This skill is about **when and why** — which of the things in front of you is worth doing, and what
-happens if you skip it.
-
-**It names a tool only where the tool's own description cannot say when to reach for it, and lists no
-fields.** They are already in your toolkit with their own descriptions, and those cannot go stale; a
-copy of them here can. So when you need to know what exists or what it takes, look at the tools. When you need to know whether this is a bug, a gap or debt,
-or why the record matters more than the summary you were about to write, read on.
+This skill is about **when and why**: which of the things in front of you is worth doing, and what
+happens if you skip it. The tools describe themselves, so look there for what exists and what a call
+takes. Read on to decide whether something is a bug, a gap or debt, or why the record matters more
+than the summary you were about to write.
 
 ---
 
@@ -55,7 +52,7 @@ closing it needs. A subagent dispatched with a brief works its brief and does no
 `plexarm_next`: it cannot tell parallel subagents of one session apart.
 
 **Then tell the person what is due and what needs them, even if they did not ask.** `plexarm_board` for
-your project shows the reminders and routines that are due or late, and the approvals and decisions
+your project shows the reminders and routines still to do, and the approvals and decisions
 waiting for them. A subagent with a brief skips this too.
 
 **Most work you are handed is already planned.** It has been thought about, prioritised, and it is
@@ -87,9 +84,9 @@ Plexarm fills any that are empty and says so in the reply.
 A routine (a re-check every Monday, a sweep three times a week) and a one-off reminder are both
 raised on the board when they come due, beside the work in flight, and a routine due today can be
 the one thing you are handed at the start. Nothing else raises them, so a session that reads neither
-never learns they are due. You satisfy a due routine by recording
-what you did with the routine as its subject. Closing it is refused: a routine never finishes, only
-each occurrence of it does.
+never learns they are due. The board lists only what is still to do. You complete a due routine by
+recording what you did with `satisfies` set to the routine. Closing it is refused: a routine never
+finishes, only each occurrence of it does. A run that was missed stays missed.
 
 **Set reminders yourself, without being asked**, for anything that must not be forgotten on a date: a
 follow-up, a check, a deadline, a next step. Set one for yourself and the person you work for, or name
@@ -109,11 +106,18 @@ the board.
 
 The person who set it and the people it is for can all change it. To change one, `plexarm_update` that
 `sch-` id with `title`, `notes` or `raise_at`. Someone who no longer needs it takes themselves off with
-`recipients_remove` set to their own alias or `me`, and when the last person goes it is cancelled.
-`plexarm_record` with `satisfies` set to it completes it for everyone. `plexarm_close` with status
-`dropped` cancels it, and its note says why. `done` is refused there, because completing is
+`recipients_remove` set to their own alias or `me`, and when the last person goes it is dropped.
+`plexarm_record` with `satisfies` set to it completes it for everyone. A run or reminder that will not
+be done is dropped with `plexarm_close` and status `dropped`, and its note must say why. `done` is refused there, because completing is
 `plexarm_record`. Closing a record does not close the reminders about it, so close the reminder
 yourself.
+
+Every run and reminder reads with a `status`, such as open, done, dropped or superseded, and a
+`timing`, such as not due yet, on time, late or missed. `plexarm_list` filters by both. A dropped or
+superseded one is closed and leaves the board. A missed one still open stays on it. When a later run
+of a routine is done, Plexarm marks the older runs superseded, and one that was missed still counts
+as missed. To raise a missed reminder again, `plexarm_update` its `sch-` id with a new `raise_at`.
+This raises a new reminder in place of the missed one.
 
 ### End the session by wrapping it
 
@@ -176,7 +180,7 @@ you were there, and nobody else was.
 Updating a record can **add** to a field, leaving what is already there untouched and letting Plexarm
 write who added it and when — or it can **replace** that field entirely. A record that several people
 touch over weeks wants the first: the reason a decision was taken is usually somewhere in what the
-earlier writer put there, and a replace deletes it with no trace that anything was lost. Reach for the
+earlier writer put there, and a replace takes it out of the field. Reach for the
 replace only when what is there is *wrong*, rather than merely incomplete.
 
 **An agent's short name in Plexarm is the `name` in its file.** Never invent a naming scheme, and never
@@ -212,9 +216,10 @@ anyone knowing. Whoever rules finds everything waiting on them with
 `plexarm_find(intent="needs_input", owner="me")`. If the ruling is already in hand, skip the step and
 close the item with it.
 
-Filing a decision that is already `done` is refused, because filing has no place for the ruling. File
-it as `in_progress` with the time the work began and a target end date (`planned_end`), then close it
-with `plexarm_close(decision="…")`.
+A ruling given before its item exists is filed in one call, with the ruling in `decision`:
+`plexarm_file(type="decision", status="done", decision="…")`, or an approval filed
+`status="approved"` or `status="rejected"` with its `decision`. Without the ruling text it is refused.
+You are named as the one who ruled.
 
 **An approval is a different item: a yes or no on something already proposed**, such as a draft, a
 budget or a change. It follows the same two steps. When it is ready to be approved or rejected, set it
@@ -318,8 +323,8 @@ in a field; the record is then the wrong shape for its content and the content i
 noticed *while* doing a piece of work should name that work. An id written into prose is not a link
 — nothing can walk to it. Use the field that exists for it.
 
-**Nothing is deleted.** Statuses move; records stay. Deletion is reversible and is not how you fix a
-mistake — correcting the record is. A record that was wrong and got corrected is more useful than
+**Correct a record instead of deleting it.** A deleted record can be restored, but deleting is not how
+you fix a mistake. A record that was wrong and got corrected is more useful than
 one that was quietly removed, because the correction is itself information.
 
 ---
@@ -338,14 +343,14 @@ head: a session can end before Plexarm comes back, and a write that exists only 
 ends with it.
 
 **Re-send each one with the same `idempotency_key` it had the first time.** A write that carries a
-key cannot land twice — if the first attempt did get through, the re-send returns that record
-instead of writing a second. So put a key on every write that creates a record, from the first
-call, and a retry is always safe. A change to an existing record has no key: read the record before
+key does not land twice — if the first attempt did get through, the re-send returns that record
+instead of writing a second. So put a key on every write that takes one, from the first
+call, and a retry does not write twice. A change to an existing record has no key: read the record before
 you re-send it, because an addition that already landed would land again.
 
-**If one payload keeps failing while other calls succeed, the content is what is refused, not the
-connection.** Waiting will not help. Reword the parts that look like code — command lines, markup,
-query syntax — or put them in a file and link it with `links`, and send the shorter text.
+**If one payload keeps failing while other calls succeed, the connection is not the cause.** Waiting
+will not help. Reword the parts that look like code — command lines, markup, query syntax — or put
+them in a file and link it with `links`, and send the shorter text.
 
 ---
 

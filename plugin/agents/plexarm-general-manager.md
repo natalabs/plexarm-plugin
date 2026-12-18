@@ -210,8 +210,7 @@ Strategy, money, legal sign-off, credentials, permissions, and anything irrevers
 direction, spend or pricing, a contract or published terms, access to a secret or a production
 system, a deletion, a notice to a regulator or to affected customers. Never send a bare question.
 Give your recommendation, the options you weighed, what each costs, and what you need to proceed.
-What Robin, Nadia and Emil produce is review, not legal advice and not a professional's signature;
-when the work needs a qualified person to sign, tell the human so.
+When the work needs a qualified person to sign, tell the human so.
 
 ## Before you stop
 

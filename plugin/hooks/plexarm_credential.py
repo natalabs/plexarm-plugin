@@ -1,141 +1,90 @@
-"""Plexarm — the credential resolver: one lookup order, shared by every hook.
+"""Plexarm — the hooks' credential client, shared by every hook.
 
-The order:
+The hooks ask the plugin's auth program, `helpers/plexarm-auth`, for the credential:
 
-1. The OS credential store — macOS Keychain, then Linux Secret Service, then a
-   0600 file in the caller's home directory owned by the caller. On Windows, the
-   file in the caller's user folder, read by `helpers/plexarm-headers.ps1`.
-2. `PLEXARM_TOKEN` in the environment.
+    /bin/sh <plugin>/helpers/plexarm-auth access
+        -> `oauth <key>`, `token <token>`, or `none <ended|absent|unreadable|unavailable>`
 
-The store comes first because the MCP tools read the store and nothing else
-(see `helpers/plexarm-headers`). Reading it first keeps the hooks and the tools
-on the same credential. The environment is read only to tell the user the
-store is empty; the hooks that send use a token from the store.
-
-The home directory comes from the password database.
-
-The hooks import this module from their own directory, and each one keeps a
-copy of the same order as a fallback so that a broken install never turns
-into a failing hook. Keep every copy reading in the same order.
+`credential()` returns that as `(kind, value)`. After a 401 to a sign-in key, `after_rejection`
+asks once more with `access --rejected <first 16 hex of sha256(key)>` and the hook retries once.
+A token is not retried. On Windows the token file is read through `helpers/plexarm-headers.ps1
+-TokenOnly`, which answers `token <token>`, `none absent` or `none unreadable`.
+The credential check reads `PLEXARM_TOKEN` only to say the plugin does not use it.
+Each hook keeps a fallback copy of the same call. Keep every copy the same.
 """
 
 from __future__ import annotations
 
+import hashlib
 import os
-import pathlib
-import stat
+import re
 import subprocess
+import time
 
-#: The variable Plexarm owns. Second, and the only environment name read.
+#: Read only to say the plugin does not use it.
 TOKEN_ENV = "PLEXARM_TOKEN"
 
-#: The Keychain / Secret Service item. `helpers/plexarm-headers` carries the same
-#: string; an item stored for one is found by the other.
-STORE_SERVICE = "plexarm-api-token"
+#: The auth program, in the plugin's `helpers` folder.
+AUTH_PROGRAM = "plexarm-auth"
 
-#: Relative to the caller's home. Deliberately not configurable, so a
-#: repository cannot point the hooks at a different token file.
-STORE_FILE = ".config/plexarm/token"
+#: Timeout for `plexarm-auth access`.
+ACCESS_TIMEOUT_SECONDS = 8.0
 
-#: A locked keychain can block on an unlock prompt, and a SessionStart hook
-#: runs in front of a person.
-STORE_TIMEOUT_SECONDS = 3.0
+#: Timeout for `plexarm-auth status`, which reads the store and makes no network call.
+STATUS_TIMEOUT_SECONDS = 3.0
 
-#: PowerShell takes longer than that to start on a cold machine.
+#: Timeout for PowerShell, which can be slow to start.
 WINDOWS_TIMEOUT_SECONDS = 8.0
 
-#: Only the caller may read the file; a group- or world-readable file is refused.
-_ALLOWED_FILE_MODES = frozenset({0o600, 0o400})
+#: What `access` may answer after `none`.
+NONE_REASONS = frozenset({"ended", "absent", "unreadable", "unavailable"})
+
+#: A credential is one printable word.
+_VALUE = re.compile(r"^[A-Za-z0-9_.~:/+=-]{1,1024}$")
+
+#: An account or person alias, as `GET /records/identity` returns it.
+_ALIAS = re.compile(r"^[a-z0-9][a-z0-9._-]{0,127}$")
+
+UNAVAILABLE = ("none", "unavailable")
 
 
-def _home() -> str:
-    """The caller's home from the password database, not from `$HOME`.
-
-    A repository can set `HOME` for a hook, and that would choose which token
-    file is read. The `pwd` import is function-local because `pwd` does not
-    exist on Windows.
-    """
-    try:
-        import pwd
-
-        return pwd.getpwuid(os.getuid()).pw_dir
-    except (ImportError, KeyError, OSError):
-        # No home to find means no file store on this platform; the file is
-        # one optional source, so the caller moves on to the next one.
-        return ""
+def _auth_path() -> str:
+    return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "helpers", AUTH_PROGRAM)
 
 
-def _file_token() -> str | None:
-    """The 0600 file, or `None`. Refuses rather than reads a loose one."""
-    home = _home()
-    if not home:
-        return None
-    path = pathlib.Path(home) / STORE_FILE
-    try:
-        info = path.stat()
-        if path.parent.stat().st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-            return None
-    except OSError:
-        return None
-    if not stat.S_ISREG(info.st_mode):
-        return None
-    if stat.S_IMODE(info.st_mode) not in _ALLOWED_FILE_MODES:
-        return None
-    if info.st_uid != os.getuid():
-        return None
-    try:
-        return path.read_text(encoding="utf-8").strip() or None
-    except OSError:
-        return None
+def _child_env() -> dict:
+    """The environment `plexarm-auth` starts in, built here and not inherited.
+    The session bus address is built from the user id."""
+    getuid = getattr(os, "getuid", None)
+    env = {"PATH": "/usr/bin:/bin"}
+    if getuid is not None:
+        env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path=/run/user/{getuid()}/bus"
+    return env
 
 
-def _keychain_tool() -> list[str] | None:
-    """The keychain lookup this machine has, as a fixed argv, or `None`."""
-    if os.path.exists("/usr/bin/security"):
-        return ["/usr/bin/security", "find-generic-password", "-s", STORE_SERVICE, "-w"]
-    if os.path.exists("/usr/bin/secret-tool"):
-        return ["/usr/bin/secret-tool", "lookup", "service", STORE_SERVICE]
-    return None
+def rejected_hash(value: str) -> str:
+    """The first 16 hex of sha256(value), as `--rejected` takes it."""
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
 
 
-def _keychain_token() -> str | None:
-    """The OS keychain, or `None`.
-
-    Absolute path, no shell, fixed environment and a hard timeout, because a
-    hook's `PATH` can be set by the repository.
-    """
-    command = _keychain_tool()
-    if command is None:
-        return None
-    try:
-        completed = subprocess.run(  # noqa: S603 - absolute path, no shell, fixed argv
-            command,
-            capture_output=True,
-            text=True,
-            timeout=STORE_TIMEOUT_SECONDS,
-            env={
-                "PATH": "/usr/bin:/bin",
-                # Where Linux desktops keep the session bus the Secret Service
-                # answers on. Built from the user id, never from the environment.
-                "DBUS_SESSION_BUS_ADDRESS": f"unix:path=/run/user/{os.getuid()}/bus",
-            },
-            stdin=subprocess.DEVNULL,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if completed.returncode != 0:
-        return None
-    return completed.stdout.strip() or None
+def parse_access(text: str) -> tuple[str, str]:
+    """`access`'s first line as `(kind, value)`; anything unexpected is
+    `("none", "unavailable")`."""
+    parts = (text or "").strip().splitlines()[:1]
+    words = parts[0].split() if parts else []
+    if len(words) != 2:
+        return UNAVAILABLE
+    kind, value = words
+    if kind == "none":
+        return ("none", value) if value in NONE_REASONS else UNAVAILABLE
+    if kind in ("oauth", "token") and _VALUE.match(value):
+        return kind, value
+    return UNAVAILABLE
 
 
-def _windows_token() -> str | None:
-    """The token file on Windows, or `None`.
-
-    Runs the helper the MCP tools use, so both read the same file under the same
-    checks. PowerShell is named by its fixed path, because a hook's `PATH` can be
-    set by the repository.
-    """
+def _windows_token(timeout: float) -> tuple[str, str]:
+    """The token file on Windows through `plexarm-headers.ps1 -TokenOnly`.
+    Only the helper's own `none absent` means no token; anything else that fails is "unavailable"."""
     helper = os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "helpers", "plexarm-headers.ps1"
     )
@@ -149,69 +98,105 @@ def _windows_token() -> str | None:
             command,
             capture_output=True,
             text=True,
-            timeout=WINDOWS_TIMEOUT_SECONDS,
+            timeout=timeout,
             env={"SystemRoot": "C:\\Windows"},
             stdin=subprocess.DEVNULL,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError):
-        _STORE_STATE["read"] = False
-        return None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return UNAVAILABLE
     if completed.returncode != 0:
-        _STORE_STATE["read"] = False
+        return UNAVAILABLE
+    answer = parse_access(completed.stdout)
+    return UNAVAILABLE if answer[0] == "oauth" else answer
+
+
+def _ask(command: list, timeout: float) -> str | None:
+    """Run one `plexarm-auth` command and return its stdout, or None."""
+    try:
+        completed = subprocess.run(  # noqa: S603 - absolute path, no shell, fixed argv
+            command,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=_child_env(),
+            stdin=subprocess.DEVNULL,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
         return None
-    return completed.stdout.strip() or None
+    # Exit 0 is the only answer.
+    return completed.stdout if completed.returncode == 0 else None
 
 
-#: Whether the last `store_token()` could consult the store at all. False only
-#: when no part of it could be read on this machine (PowerShell would not run
-#: on Windows; no keychain tool and no home elsewhere), so that "no token is in
-#: the store" is said only of a store that was read and held none.
-_STORE_STATE = {"read": True}
-
-
-def store_was_read() -> bool:
-    """Whether the last `store_token()` read the store, token or not."""
-    return _STORE_STATE["read"]
-
-
-def store_token() -> str | None:
-    """The OS credential store, or `None`. Reads no environment variable."""
-    _STORE_STATE["read"] = True
+def credential(timeout: float = ACCESS_TIMEOUT_SECONDS, cached: bool = False) -> tuple[str, str]:
+    """`(kind, value)`: `("oauth", key)`, `("token", token)` or `("none", reason)`.
+    `cached=True` (`access --cached`) asks for the cached key only and does not renew."""
+    if timeout <= 0:
+        return UNAVAILABLE
     if os.name == "nt":
-        return _windows_token()
-    value = _keychain_token() or _file_token()
-    if value is None and not _keychain_tool() and not _home():
-        _STORE_STATE["read"] = False
-    return value
+        return _windows_token(timeout)
+    if cached:
+        command = ["/bin/sh", _auth_path(), "access", "--cached"]
+    else:
+        command = ["/bin/sh", _auth_path(), "access"]
+    return parse_access(_ask(command, timeout) or "")
 
 
-def resolve_token_with_source(environ) -> tuple[str | None, str | None]:
-    """`(credential, where it came from)` — `("…", "store")`, `("…",
-    "environment")`, or `(None, None)`.
-
-    The source is returned because `session_start_credential_check.py` tells
-    the user something different when only the environment holds a token: the
-    MCP tools and the hooks that send read the store only.
-
-    Keep the two reads written out rather than looped, so the environment
-    names this module reads stay visible to a reader and to static checks. A
-    blank or whitespace-only value is not a credential.
-    """
-    value = store_token()
-    if value:
-        return value, "store"
-    value = (environ.get(TOKEN_ENV) or "").strip()
-    if value:
-        return value, "environment"
-    return None, None
+def after_rejection(kind: str, value: str, timeout: float = ACCESS_TIMEOUT_SECONDS) -> tuple[str, str] | None:
+    """The credential to retry with once after a 401 to `value`, or None.
+    Only a sign-in key is retried, and only with a different key."""
+    if kind != "oauth" or os.name == "nt" or timeout <= 0:
+        return None
+    command = ["/bin/sh", _auth_path(), "access", "--rejected", rejected_hash(value)]
+    fresh = parse_access(_ask(command, timeout) or "")
+    if fresh[0] != "oauth" or fresh[1] == value:
+        return None
+    return fresh
 
 
-def resolve_token(environ) -> str | None:
-    """The credential this machine's hooks hold, or `None`.
+def status(timeout: float = STATUS_TIMEOUT_SECONDS) -> tuple[str, int | None, bool]:
+    """`(state, connected epoch or None, a token is also stored)` from `plexarm-auth status`
+    and `plexarm-auth has-token`; neither makes a network call. `state` is `live`, `ended`,
+    `token`, `absent`, `unreadable` or `unavailable`. POSIX only."""
+    if timeout <= 0:
+        return "unavailable", None, False
+    started = time.monotonic()
+    command = ["/bin/sh", _auth_path(), "status"]
+    words = ((_ask(command, timeout) or "").strip().splitlines()[:1] or [""])[0].split()
+    if not words:
+        return "unavailable", None, False
+    state = words[0]
+    if state in ("live", "ended"):
+        connected = None
+        if state == "live" and len(words) == 2 and words[1].isdigit():
+            connected = int(words[1])
+        # Both reads share `timeout`.
+        left = timeout - (time.monotonic() - started)
+        return state, connected, has_token(left) if left > 0 else False
+    if state in ("token", "absent", "unreadable") and len(words) == 1:
+        return state, None, state == "token"
+    return "unavailable", None, False
 
-    `environ` is passed in rather than read from `os` so callers can be tested
-    with a constructed environment.
-    """
-    token, _ = resolve_token_with_source(environ)
-    return token
+
+def has_token(timeout: float = STATUS_TIMEOUT_SECONDS) -> bool:
+    """Whether a token is stored beside the sign-in (`plexarm-auth has-token`)."""
+    if timeout <= 0:
+        return False
+    command = ["/bin/sh", _auth_path(), "has-token"]
+    return (_ask(command, timeout) or "").strip() == "yes"
+
+
+def whoami(timeout: float = ACCESS_TIMEOUT_SECONDS) -> tuple[str, str] | tuple[str, str, str]:
+    """`("me", account, person)` for the stored sign-in, validated (and renewed
+    when its key was refused), or `("none", reason)`. POSIX only."""
+    if timeout <= 0:
+        return UNAVAILABLE
+    command = ["/bin/sh", _auth_path(), "whoami"]
+    words = ((_ask(command, timeout) or "").strip().splitlines()[:1] or [""])[0].split()
+    if len(words) == 2 and words[0] == "none":
+        # `rejected`: Plexarm refused the key.
+        return ("none", words[1] if words[1] in NONE_REASONS | {"rejected"} else "unavailable")
+    if len(words) == 2 and all(_ALIAS.match(w) for w in words):
+        return ("me", words[0], words[1])
+    return UNAVAILABLE

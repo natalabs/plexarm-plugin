@@ -4,92 +4,15 @@ exec /bin/sh "${0%/*}/python.sh" "$0" "$@"
 
 Plexarm — the SessionStart agent-roster sync.
 
-Fires when a session starts, after `/clear` and on a resume. Reads the top of the
-agent files of every supported tool in the folders this session can use, and
-`POST`s their name, role and manager, with the level and tool each came from, to
-`/records/sync-agents`. In an owner's or admin's session, that creates any agent
-not already in the account's roster and updates one whose file differs.
-
-════════════════════════════════════════════════════════════════════════════════
-ONE SCRIPT, ONE ADAPTER PER HOST
-════════════════════════════════════════════════════════════════════════════════
-Claude Code, Cursor, Codex, Grok and Antigravity can all run this same file from
-the same plugin tree. Which host ran it is told from markers, and Claude Code is
-matched first and positively: its own process, named by `CLAUDE_PID`. Only when
-that fails is an environment or input marker trusted. A host with no adapter
-gets no request and no line. A wrong match can change which folders are read and
-whether a line is shown, never where a byte goes or with which token.
-
-Every adapter reads the same folder set: `.claude`, `.cursor`, `.codex`
-(TOML), `.grok`, `.gemini` and Antigravity's folders, in the person's home and in
-the repository, plus the plugin's own `agents/`. Same-name files are settled here,
-level first (the person's, then the repository's, then the plugin's), then by a
-fixed tool order. The level order lives in `LEVEL_ORDER` and nowhere else.
-
-`/plexarm:connect` runs this same file with `--report`, because installing the
-plugin, `/reload-plugins` and an MCP reconnect fire no session event. In that
-form it reads no standard input, takes the repository from the folder the session
-process is in and from nowhere else, and prints what happened in plain lines,
-whether or not anything changed.
-
-An agent that is not in the roster cannot be named on a record, so its work
-would be attributable to nobody. The agent files live on the user's machine,
-where the Plexarm API cannot read them, so a hook is the only place this sync
-can run without relying on an agent to remember to do it.
-
-════════════════════════════════════════════════════════════════════════════════
-A MISSING FILE MEANS NOTHING
-════════════════════════════════════════════════════════════════════════════════
-What one session loads depends on where and how it was started: repository
-agents only inside that repository, and user agents only when the session
-loads user settings. An absent alias is therefore evidence of nothing, so this
-sync never retires an agent.
-
-The plugin's own agents, in the `agents/` folder beside this hook's folder, are
-the third scope. That folder is found from this file's own path, never from the
-environment, and it is read whenever the hook runs: the hook runs only when the
-plugin is loaded, and a loaded plugin's agents are loaded with it. A user file
-with the same alias wins over a repository's, and a repository's over the plugin's.
-When a repository's file replaces a plugin agent, the session is told which.
-
-════════════════════════════════════════════════════════════════════════════════
-IT SENDS ONLY THE SCOPES THE SESSION LOADED
-════════════════════════════════════════════════════════════════════════════════
-Claude Code reads `~/.claude/agents/` when the session loads the `user`
-setting source and `<project>/.claude/agents/` when it loads `project`. The
-sources are chosen by `--setting-sources` on the command line that started the
-session; without the flag a session loads all of them. A hook is told neither,
-so this one reads the command line of the Claude Code process that ran it. When
-it cannot read that command line, or cannot be sure the process it read is the
-session, it sends only the plugin's own agents and says so in one line.
-
-On Windows the same four facts — a process's command line, its parent, its
-folder and the person's home — come from the Windows API, and the walk to the
-Claude Code process goes past the shell processes Git Bash leaves in between.
-
-In Claude Code the `user` source decides every person-level folder and `project`
-every repository folder, whichever tool's folder it is.
-
-With `CLAUDE_CONFIG_DIR` set to anything but `~/.claude`, Claude Code loads the
-user's agents from that folder instead. This hook still reads Claude's person
-folder only at `~/.claude/agents/`, so in that session it sends none of those
-and says so in one line.
-
-A session nobody is attending still sends its repository's agents:
-`CLAUDE_CODE_SESSION_ATTENDED` decides only `client.shown`,
-whether the person can see this hook's line. When it is not "1" the server keeps
-a notice for the next owner's or admin's session instead.
-
-`PLEXARM_AGENT_SYNC` can only turn the sync off. `CLAUDE_CODE_SESSION_ATTENDED`
-decides only `shown`. `CLAUDE_PID` is compared with the session's process id,
-and a mismatch can only stop the sync. `CLAUDE_CONFIG_DIR` can only stop Claude's
-person folder being sent. `GROK_HOOK_EVENT` and `CURSOR_VERSION` can only stop
-the sync, and only when the Claude Code process was not found. No value of any of
-them changes where a byte goes.
-
-It is silent when it changes nothing, which after the first run is most runs. It
-is not silent when it sent nothing or got no good answer: each of those adds one
-fixed line to the session's context saying what to do.
+Runs when a session starts, after `/clear` and on a resume. Reads the top of the agent files in
+`.claude`, `.cursor`, `.codex`, `.grok`, `.gemini` and Antigravity's folders (your home folder and
+the repository), and in the plugin's own `agents/`. `POST`s each agent's name, role and manager, with
+its level and tool, the plugin's version, the tool that ran this hook and whether a person can see
+its line, to Plexarm (`/records/sync-agents`). In an owner's or admin's session
+that adds agents the roster lacks and updates ones whose file differs. It never removes one.
+In Claude Code it reads the session's command line to see which folders the session loaded. If it
+cannot, it sends only the plugin's agents and says so. `/plexarm:connect` runs it with `--report`.
+Switch off: `PLEXARM_AGENT_SYNC=off` (or `0`), or `PLEXARM_HOOKS_OFF=session_start_agent_sync`.
 """
 
 from __future__ import annotations
@@ -101,148 +24,73 @@ import re
 import socket
 import sys
 import threading
+import time
 import unicodedata
 
-# ─────────────────────────────────────────────────────────────────────────────
-# THE CREDENTIAL, through the shared resolver in `plexarm_credential.py`.
-#
-# The import is wrapped and the same lookup order repeated below it, so that a
-# broken install never turns into a failing hook. Keep this copy reading in the
-# same order as the module.
-# ─────────────────────────────────────────────────────────────────────────────
+# The credential, from `plexarm_credential.py`. The fallback makes the same call
+# through the helper and reads nothing else. Keep it the same as the module.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
-    from plexarm_credential import (  # noqa: E402
-        STORE_SERVICE,
-        TOKEN_ENV,
-        resolve_token,
-        resolve_token_with_source,
-        store_token,
-        store_was_read,
-    )
+    from plexarm_credential import TOKEN_ENV, after_rejection, credential  # noqa: E402
 except BaseException:  # noqa: BLE001 - a hook must not fail on its own imports
+    import hashlib as _hashlib
     import subprocess as _subprocess
 
     TOKEN_ENV = "PLEXARM_TOKEN"
-    STORE_SERVICE = "plexarm-api-token"
-    STORE_FILE = ".config/plexarm/token"
-    STORE_TIMEOUT_SECONDS = 3.0
-    _FALLBACK_STORE = {"read": True}
 
-    def store_token():  # type: ignore[misc]
-        _FALLBACK_STORE["read"] = True
+    def _fallback_access(extra: list, timeout: float) -> tuple:
+        helpers = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "helpers")
         if os.name == "nt":
-            # The helper the MCP tools use, by fixed paths; see plexarm_credential.
-            helper = os.path.join(
-                os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "helpers", "plexarm-headers.ps1"
+            command = [
+                "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+                "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                "-File", os.path.join(helpers, "plexarm-headers.ps1"), "-TokenOnly",
+            ]  # fmt: skip
+            env = {"SystemRoot": "C:\\Windows"}
+        else:
+            command = ["/bin/sh", os.path.join(helpers, "plexarm-auth"), "access", *extra]
+            env = {"PATH": "/usr/bin:/bin"}
+        try:
+            completed = _subprocess.run(  # noqa: S603 - absolute path, no shell
+                command,
+                capture_output=True,
+                text=True,
+                timeout=min(timeout, 8.0),
+                env=env,
+                stdin=_subprocess.DEVNULL,
+                check=False,
             )
-            try:
-                completed = _subprocess.run(  # noqa: S603 - absolute path, no shell
-                    [
-                        "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
-                        "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-                        "-File", helper, "-TokenOnly",
-                    ],  # fmt: skip
-                    capture_output=True,
-                    text=True,
-                    timeout=8.0,
-                    env={"SystemRoot": "C:\\Windows"},
-                    stdin=_subprocess.DEVNULL,
-                    check=False,
-                )
-            except (OSError, _subprocess.SubprocessError):
-                completed = None
-            if completed is None or completed.returncode != 0:
-                _FALLBACK_STORE["read"] = False
-                return None
-            return completed.stdout.strip() or None
-        command = None
-        if os.path.exists("/usr/bin/security"):
-            command = ["/usr/bin/security", "find-generic-password", "-s", STORE_SERVICE, "-w"]
-        elif os.path.exists("/usr/bin/secret-tool"):
-            command = ["/usr/bin/secret-tool", "lookup", "service", STORE_SERVICE]
-        if command is not None:
-            try:
-                completed = _subprocess.run(  # noqa: S603 - absolute path, no shell
-                    command,
-                    capture_output=True,
-                    text=True,
-                    timeout=STORE_TIMEOUT_SECONDS,
-                    env={
-                        "PATH": "/usr/bin:/bin",
-                        "DBUS_SESSION_BUS_ADDRESS": f"unix:path=/run/user/{os.getuid()}/bus",
-                    },
-                    stdin=_subprocess.DEVNULL,
-                    check=False,
-                )
-            except (OSError, _subprocess.SubprocessError):
-                completed = None
-            if completed is not None and completed.returncode == 0 and completed.stdout.strip():
-                return completed.stdout.strip()
-        try:
-            import pwd
+        except (OSError, _subprocess.SubprocessError, ValueError):
+            return ("none", "unavailable")
+        words = completed.stdout.strip().split()
+        if completed.returncode != 0:
+            return ("none", "unavailable")
+        kinds = ("token", "none") if os.name == "nt" else ("oauth", "token", "none")
+        if len(words) == 2 and words[0] in kinds:
+            return words[0], words[1]
+        return ("none", "unavailable")
 
-            home = pwd.getpwuid(os.getuid()).pw_dir
-        except (ImportError, KeyError, OSError):
-            home = None
-        if not home:
-            if command is None:
-                _FALLBACK_STORE["read"] = False
+    def credential(timeout: float = 8.0, cached: bool = False) -> tuple:  # type: ignore[misc]
+        return _fallback_access(["--cached"] if cached else [], timeout)
+
+    def after_rejection(kind: str, value: str, timeout: float = 8.0):  # type: ignore[misc]
+        if kind != "oauth" or os.name == "nt":
             return None
-        path = os.path.join(home, STORE_FILE)
-        try:
-            info = os.stat(path)
-            if os.stat(os.path.dirname(path)).st_mode & 0o022:
-                return None
-            if (info.st_mode & 0o170000) != 0o100000:
-                return None
-            if (info.st_mode & 0o777) not in (0o600, 0o400):
-                return None
-            if info.st_uid != os.getuid():
-                return None
-            with open(path, encoding="utf-8") as handle:
-                return handle.read().strip() or None
-        except OSError:
-            return None
-
-    def store_was_read():  # type: ignore[misc]
-        return _FALLBACK_STORE["read"]
-
-    def resolve_token_with_source(environ):  # type: ignore[misc]
-        value = store_token()
-        if value:
-            return value, "store"
-        value = (environ.get(TOKEN_ENV) or "").strip()
-        if value:
-            return value, "environment"
-        return None, None
-
-    def resolve_token(environ):  # type: ignore[misc]
-        return resolve_token_with_source(environ)[0]
+        digest = _hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
+        fresh = _fallback_access(["--rejected", digest], timeout)
+        return fresh if fresh[0] == "oauth" and fresh[1] != value else None
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# COMPILED-IN CONFIGURATION. See RULE 1.
-# ─────────────────────────────────────────────────────────────────────────────
+# Where it sends.
 API_HOST = "api.plexarm.com"
 API_PATH = "/records/sync-agents"
 
-#: The one environment variable read, and it can only disable. See RULE 1.
-#: Any value other than the two below leaves the sync on.
+#: Set to `off` or `0`, it turns the sync off.
 DISABLE_ENV = "PLEXARM_AGENT_SYNC"
 DISABLE_VALUES = frozenset({"off", "0"})
 
-# ─────────────────────────────────────────────────────────────────────────────
-# THE SWITCHBOARD — is this hook on at all?
-#
-# `switches.json`, beside this file, carries the shipped default for every hook
-# in the plugin. `PLEXARM_HOOKS_OFF` and `PLEXARM_HOOKS_ON` override it on one
-# machine: comma-separated hook names, set for example in the `env` block of a
-# user's `settings.json`. OFF beats ON beats the file beats default-on.
-#
-# This block is copied verbatim into every Python hook in this directory,
-# because each hook runs as a standalone script. Keep the copies identical.
-# ─────────────────────────────────────────────────────────────────────────────
+# Is this hook on? `switches.json` holds the default, and PLEXARM_HOOKS_OFF or
+# PLEXARM_HOOKS_ON overrides it (OFF wins). Keep this block identical in every hook.
 HOOK_NAME = "session_start_agent_sync"
 SWITCHES_FILE = "switches.json"
 SWITCH_ON_ENV = "PLEXARM_HOOKS_ON"
@@ -268,60 +116,55 @@ def switched_on(name: str, environ: dict) -> bool:
         return True
 
 
-#: Connect and read timeouts, set in the client; the `timeout` in `hooks.json`
-#: is only an outer bound.
+#: Connect and read timeouts, set in the client. One attempt, not retried.
 CONNECT_TIMEOUT_SECONDS = 2.0
-READ_TIMEOUT_SECONDS = 3.0
+READ_TIMEOUT_SECONDS = 5.0
 
-#: A socket timeout does not bound the name lookup, so the lookup runs on a
-#: worker thread that is abandoned after this long.
+#: The name lookup runs on a worker thread, given up after this long.
 RESOLVE_TIMEOUT_SECONDS = 2.0
 
-#: Which `SessionStart` sources sync. It only creates and brings files into
-#: line, so a repeat costs one request and changes nothing. `compact` is left
-#: out: it can run with no person acting.
+#: Time budget in seconds: the whole hook, one request, the credential call.
+HOOK_BUDGET_SECONDS = 9.0
+REQUEST_SECONDS = 3.5
+CREDENTIAL_TIMEOUT_SECONDS = 5.0
+
+#: The `SessionStart` sources that sync. `compact` does not.
 SYNC_ON_SOURCES = frozenset({"startup", "resume", "clear"})
 
-#: What marks a session with no terminal on its command line: a short-flag
-#: cluster holding `p` (`-p`, `-pc`, `-cp`), `--print`, or a stream format.
+#: Marks a session with no terminal: `-p`, `--print` or a stream format.
 _SHORT_PRINT = re.compile(r"^-[a-zA-Z]*p[a-zA-Z]*$")
 HEADLESS_FLAGS = ("--print", "--input-format", "--output-format")
 
 #: The one argument: run by `/plexarm:connect`, not by Claude Code.
 REPORT_FLAG = "--report"
 
-#: Bounds. Over `MAX_AGENTS_SENT` the hook stops reading and says so in its
-#: notice.
+#: Limits. Past `MAX_AGENTS_SENT` it stops reading and says so.
 MAX_AGENTS_SENT = 300
 MAX_AGENT_FILE_BYTES = 256 * 1024
 MAX_DISPLAY_NAME = 60
 MAX_ROLE = 80
 
 #: What a name or role may hold besides letters, marks and digits. Keep it, and
-#: both caps above, identical to the API's.
+#: both caps above, the same as the API's.
 _FILE_TEXT_MARKS = frozenset(" .,'’&/+()-")
 _FILE_TEXT_INVISIBLE = (
     (0x034F, 0x034F), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180D),
     (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFFA0, 0xFFA0), (0xE0100, 0xE01EF),
 )
 
-#: What an agent alias may be, copied because a hook runs on the user's machine
-#: and cannot import server code. Keep the pattern and both bounds identical to
-#: Plexarm's. A value fits when its length is within the bounds AND the whole
-#: string matches (`_fits`).
+#: What an agent alias may be. Keep the pattern and both bounds the same as
+#: Plexarm's.
 _ALIAS = re.compile(r"^[a-z][a-z0-9]*(-[a-z0-9]+)*$")
 ALIAS_MIN = 3
 ALIAS_MAX = 64
 
-#: The rule in words, as Plexarm states it when it refuses an agent alias.
+#: The alias rule, in words.
 ALIAS_RULE = (
     "Agent aliases are 3 to 64 characters: lowercase letters, digits and hyphens, "
     "never two in a row. They start with a letter and do not end with a hyphen."
 )
 
-#: The longest `name:` value sent. Plexarm refuses a longer one for the whole
-#: request rather than for one agent, so it is not sent: the session is told
-#: about that file here instead.
+#: The longest `name:` value sent. A file with a longer one is named in the session.
 MAX_NAME_SENT = 200
 
 
@@ -337,81 +180,44 @@ def _fits(value: object) -> bool:
 #: The frontmatter block: `---` on line 1, to the next `---` on its own line.
 _FRONTMATTER = re.compile(r"\A---\r?\n(.*?)\r?\n---\r?\n", re.S)
 
-#: The three frontmatter keys, each anchored and single-line.
-#:
-#: `name` is the alias, not the filename: Claude Code takes an agent's identity
-#: from its `name` field, and that is what a `SubagentStart` hook receives as
-#: `agent_type`. Its value is sent as written, with one pair of quotes removed:
-#: Plexarm decides whether it is an alias, and a file it refuses is named in
-#: the session with what to rename it to.
-#:
-#: `plexarm_display_name` and `plexarm_role` are explicit keys rather than
-#: something inferred from the `description` prose, because a guessed role can
-#: be silently wrong. A file without them syncs as an alias with no persona,
-#: which `plexarm_update` can fill in later.
-#:
-#: Plexarm's keys may also be written as YAML comment lines, `# plexarm_role: …`:
-#: Codex and Gemini CLI refuse an agent file with a key they
-#: do not know, and a comment loads in every tool measured. `name` is never read
-#: from a comment: it is the tool's own key.
-#:
-#: ⛔ EACH PATTERN TAKES THE REST OF THE LINE WITH ONE GREEDY CLASS, AND THE
-#: BLANKS ARE TRIMMED IN PYTHON (`_name_value`, `_capped_value`). A lazy value
-#: followed by `[ \t]*` and an end anchor retries every split of a long run of
-#: blanks: `name: a<40,000 spaces>x` took 8 s, past the hook's 10 s budget with
-#: one file. What each reads is unchanged.
+#: The three frontmatter keys. `name` is the alias, sent as written with one pair
+#: of quotes removed. Plexarm's keys may also be YAML comment lines,
+#: `# plexarm_role: …`; `name` never is. Each pattern takes the rest of the line,
+#: and the blanks are trimmed in Python.
 _KEY_NAME = re.compile(r"^name:[ \t]*(?P<v>[^\n]*)$", re.M)
 _KEY_DISPLAY_NAME = re.compile(r"^(?:#[ \t]*)?plexarm_display_name:(?P<v>[^\n]*)$", re.M)
 _KEY_ROLE = re.compile(r"^(?:#[ \t]*)?plexarm_role:(?P<v>[^\n]*)$", re.M)
-#: The longest display name and role a line may hold to be read at all, before
-#: `_file_text`'s caps: a longer line is passed over and a later one is read.
+#: The longest line read for a display name and for a role.
 LINE_DISPLAY_NAME = 200
 LINE_ROLE = 120
 
-#: The fourth key, `plexarm_manager:` — the file's reporting-line claim.
-#: Three states, and the third is not the first spelled differently:
-#:
-#:   `plexarm_manager: none`     a declared root — sent as `""`
-#:   `plexarm_manager: <alias>`  a line — sent as the alias
-#:   no key at all               NO CLAIM — the entry carries no `manager` key,
-#:                               so it seeds nothing and is never a discrepancy
-#:
-#: The alias is taken as written, never lowercased; only the word `none` is
-#: read in any case. Any other value that is not an agent alias — empty, too
-#: long, a capital, an underscore — is reported here by the agent's alias and is
-#: never echoed and never sent: it is free text out of a file a cloned
-#: repository may have written, and one bad file must not get the whole roster
-#: refused.
+#: The fourth key, `plexarm_manager:`, is the file's reporting line.
+#:   `none`     no manager, sent as `""`
+#:   `<alias>`  sent as written
+#:   no key     no `manager` key is sent
+#: Any other value is reported by the agent's alias and not sent.
 _KEY_MANAGER = re.compile(r"^(?:#[ \t]*)?plexarm_manager:(?P<v>.*)$", re.M)
 MANAGER_ROOT = "none"
 
-#: Codex's agent file is TOML, read by regex because the
-#: hook must run on Python 3.9, which has no `tomllib`. `name = "…"` is read
-#: only above the first `[table]`; Plexarm's keys only as comment lines,
-#: `# plexarm_role = "…"`. Codex drops a whole agent file that carries a
-#: `plexarm_*` key or a `[plexarm]` table, so such a file
-#: is not an agent this session has, and is not sent.
+#: Codex agent files are TOML, read by regex. `name = "…"` is read above the
+#: first `[table]`, Plexarm's keys as comment lines, `# plexarm_role = "…"`. A
+#: file with a `plexarm_*` key or a `[plexarm]` table is not sent.
 _TOML_TABLE = re.compile(r"^[ \t]*\[", re.M)
-#: As the Markdown keys, each takes the rest of the line with one greedy class
-#: and the value is cut out in Python (`_toml_name_value`, `_capped_value`): a
-#: lazy value before blanks and an end anchor is quadratic on a long blank run.
+#: As the Markdown keys: each takes the rest of the line.
 _TOML_NAME = re.compile(r"^name[ \t]*=[ \t]*(?P<v>[^\n]*)$", re.M)
 _TOML_DISPLAY_NAME = re.compile(r"^#[ \t]*plexarm_display_name[ \t]*=(?P<v>[^\n]*)$", re.M)
 _TOML_ROLE = re.compile(r"^#[ \t]*plexarm_role[ \t]*=(?P<v>[^\n]*)$", re.M)
 _TOML_MANAGER = re.compile(r"^#[ \t]*plexarm_manager[ \t]*=(?P<v>.*)$", re.M)
 _TOML_DROPPED = re.compile(r"^[ \t]*(?:plexarm_[A-Za-z0-9_]*[ \t]*=|\[[ \t]*plexarm[ \t]*[\].])", re.M)
 
-#: The three levels, by the words the agent-facing notices use for them. A
-#: notice names a level and an alias, never a path — repository file names are
-#: chosen by whoever wrote the repository.
+#: The three levels, as the notices name them. A notice names a level and an
+#: alias, not a path.
 SCOPE_USER = "your user agents"
 SCOPE_REPO = "this repository's agents"
 SCOPE_PLUGIN = "the Plexarm plugin's agents"
 
-#: ⛔ THE LEVEL ORDER, IN THIS ONE PLACE: when two levels hold the same alias,
-#: the earlier one's file is sent. The person's own file beats a repository's,
-#: and both beat the plugin's. Swapping the first two is one edit, here, and
-#: nothing else in this file may rank levels.
+#: The level order: when two levels hold the same alias, the earlier one's file
+#: is sent. Only this tuple ranks levels.
 LEVEL_ORDER = (SCOPE_USER, SCOPE_REPO, SCOPE_PLUGIN)
 _SCOPE_RANK = {scope: rank for rank, scope in enumerate(LEVEL_ORDER)}
 
@@ -430,9 +236,8 @@ TOOL_NAMES = {
     "gemini": "Gemini CLI",
 }
 
-#: One folder set, read by every adapter:
-#: `(tool, folder)`, the folder relative to the person's home or to the
-#: repository's root. Plus the plugin's own `agents/`, which is Claude-format.
+#: The folders read: `(tool, folder)`, relative to the home folder or the
+#: repository root. The plugin's own `agents/` is read too.
 PERSON_FOLDERS = (
     ("claude", ".claude/agents"),
     ("cursor", ".cursor/agents"),
@@ -464,10 +269,7 @@ REPLACED_LEAD = f"Plexarm: {SCOPE_REPO} replace {SCOPE_PLUGIN} for these agent a
 #: How many aliases one notice line names before it stops listing.
 MAX_ALIASES_NAMED = 20
 
-# ─────────────────────────────────────────────────────────────────────────────
-# WHICH SCOPES THE SESSION LOADED. See "IT SENDS ONLY THE SCOPES THE SESSION
-# LOADED" above.
-# ─────────────────────────────────────────────────────────────────────────────
+# Which scopes the session loaded.
 SETTING_SOURCES_FLAG = "--setting-sources"
 
 #: Every source Claude Code knows, which is also what it loads without the flag.
@@ -477,13 +279,11 @@ ALL_SETTING_SOURCES = frozenset({"user", "project", "local"})
 #: `local` carries none.
 SCOPE_OF_SOURCE = {"user": SCOPE_USER, "project": SCOPE_REPO}
 
-#: Claude Code sets this to its own process id for the hooks it runs. It is
-#: only ever compared with the process id read from the system, so a value set
-#: by a repository can stop the sync but cannot choose what it sends.
+#: Claude Code sets this to its own process id. It is only compared with the
+#: process id read from the system.
 SESSION_PID_ENV = "CLAUDE_PID"
 
-#: Claude Code runs a hook command through `sh -c`. A shell that does not
-#: replace itself with the command sits between the session and the hook.
+#: Claude Code runs a hook command through `sh -c`, so a shell may sit between them.
 _SHELLS = frozenset({"sh", "bash", "dash", "zsh", "ksh"})
 #: On Windows a hook command may also pass through `cmd.exe`.
 _WINDOWS_SHELLS = frozenset({"cmd"})
@@ -493,10 +293,8 @@ MAX_WINDOWS_SHELLS = 6
 #: The most bytes of a command line read.
 MAX_ARGV_BYTES = 1024 * 1024
 
-#: Claude Code loads the user's agents from `$CLAUDE_CONFIG_DIR/agents` when
-#: this is set. The hook reads user agents only from the password database's
-#: `~/.claude/agents`, so this value can stop the user scope from being sent
-#: and never chooses a path that is read.
+#: With this set, Claude Code loads user agents from that folder. The hook reads
+#: only `~/.claude/agents`, so it sends no user agents then.
 CONFIG_DIR_ENV = "CLAUDE_CONFIG_DIR"
 
 USER_SCOPE_ELSEWHERE = (
@@ -505,11 +303,7 @@ USER_SCOPE_ELSEWHERE = (
     "reads only ~/.claude/agents."
 )
 
-# ─────────────────────────────────────────────────────────────────────────────
-# WHICH HOST RAN THIS HOOK. Claude Code is matched first,
-# by its own process; the markers below are trusted only when that fails. Each
-# names a host with no adapter, which sends nothing.
-# ─────────────────────────────────────────────────────────────────────────────
+# Which host ran this hook. Claude Code is matched first, by its own process.
 HOST_CLAUDE = "claude"
 #: Grok Build sets this for every hook it runs.
 GROK_MARKER_ENV = "GROK_HOOK_EVENT"
@@ -521,56 +315,101 @@ ANTIGRAVITY_MARKERS = ("conversationId", "workspacePaths")
 #: Said only under `--report`, in a host with no adapter.
 NO_ADAPTER = "Plexarm: the agent sync does not run in this tool, so no agents were sent."
 
-#: Said when the session's setting sources cannot be told. The plugin's own
-#: agents are still sent: no setting source decides them.
+#: Said when the session's setting sources cannot be told. The plugin's own agents are still sent.
 UNDETERMINED_SOURCES = (
     "Plexarm: your own and this repository's agents were not sent, because this "
     "hook could not tell which setting sources this session loaded. Tell the "
     "person: starting `claude` from a terminal and typing /plexarm:connect "
     "usually settles it, and plexarm_add_agents adds agents by name."
 )
-
-#: What a session is told when nothing reached the account. Fixed text: nothing
-#: from the answer, the machine or the repository is ever part of it.
-NO_TOKEN_IN_STORE = (
-    "Plexarm: this session's agents were not sent to your account, because no "
-    "token is in the credential store. Tell the person to type /plexarm:connect: "
-    "it stores the token and sends them."
+UNDETERMINED_SOURCES_WINDOWS = (
+    "Plexarm: your own and this repository's agents were not sent, because this "
+    "hook could not tell which setting sources this session loaded. Tell the "
+    "person that plexarm_add_agents adds agents by name."
 )
-#: Said instead when the store could not be read at all on this machine, so
-#: whether it holds a token is not known.
+
+#: What a session is told when nothing reached the account. Fixed text.
+#: Each line that names `/plexarm:connect` has a `_WINDOWS` twin that does not;
+#: `for_this_system` picks it.
+NO_TOKEN_IN_STORE = (
+    "Plexarm: this session's agents were not sent to your account, because the "
+    "plugin is not signed in and no token is stored. Tell the person to type "
+    "/plexarm:connect to sign in."
+)
+NO_TOKEN_IN_STORE_WINDOWS = (
+    "Plexarm: this session's agents were not sent to your account, because no "
+    "token is stored. Tell the person to create one at plexarm.com/me/tokens and store "
+    "it in the file .config\\plexarm\\token in their user folder."
+)
+#: Said instead when the store could not be read.
 STORE_UNREADABLE = (
     "Plexarm: this session's agents were not sent to your account, because this "
-    "hook could not read the credential store on this machine. Tell the person "
-    "to type /plexarm:connect: it checks the stored token and sends them."
+    "hook could not read the plugin's sign-in or token on this machine. Tell the "
+    "person to type /plexarm:connect to sign in again."
+)
+STORE_UNREADABLE_WINDOWS = (
+    "Plexarm: this session's agents were not sent to your account, because this "
+    "hook could not read the stored token on this machine. Tell the person to "
+    "store it again in the file .config\\plexarm\\token in their user folder."
 )
 TOKEN_REFUSED = (
     "Plexarm: this session's agents were not sent to your account, because "
-    "Plexarm did not accept the stored token. Tell the person they can remove "
-    "the stored token and sign in, or store a new one. /plexarm:connect walks "
-    "through both."
+    "Plexarm did not accept the stored token. Tell the person to type "
+    "/plexarm:connect to sign in, or to store a new token."
+)
+TOKEN_REFUSED_WINDOWS = (
+    "Plexarm: this session's agents were not sent to your account, because "
+    "Plexarm did not accept the stored token. Tell the person to create a new "
+    "token at plexarm.com/me/tokens and store it in the file .config\\plexarm\\token "
+    "in their user folder."
+)
+#: Under `--report` only: the plugin's sign-in was refused after one retry. Not on Windows.
+SIGN_IN_REFUSED = (
+    "Plexarm: this session's agents were not sent to your account, because "
+    "Plexarm did not accept the plugin's sign-in. Tell the person to type "
+    "/plexarm:connect to sign in again."
 )
 NO_ANSWER = (
     "Plexarm: this session's agents were not sent to your account, because "
     "api.plexarm.com could not be reached from this hook (network, proxy or "
     "certificate). Tell the person, and that /plexarm:connect tries again."
 )
+NO_ANSWER_WINDOWS = (
+    "Plexarm: this session's agents were not sent to your account, because "
+    "api.plexarm.com could not be reached from this hook (network, proxy or "
+    "certificate). Tell the person."
+)
 BAD_ANSWER = (
     "Plexarm: this session's agents may not have reached your account: "
     "Plexarm answered HTTP {status}. Tell the person, and that /plexarm:connect "
     "tries again."
 )
+BAD_ANSWER_WINDOWS = (
+    "Plexarm: this session's agents may not have reached your account: "
+    "Plexarm answered HTTP {status}. Tell the person."
+)
+
+
+def for_this_system(line: str) -> str:
+    """The line, or on Windows its `_WINDOWS` twin when it has one."""
+    if os.name != "nt":
+        return line
+    twins = {
+        NO_TOKEN_IN_STORE: NO_TOKEN_IN_STORE_WINDOWS,
+        STORE_UNREADABLE: STORE_UNREADABLE_WINDOWS,
+        TOKEN_REFUSED: TOKEN_REFUSED_WINDOWS,
+        NO_ANSWER: NO_ANSWER_WINDOWS,
+        BAD_ANSWER: BAD_ANSWER_WINDOWS,
+        UNDETERMINED_SOURCES: UNDETERMINED_SOURCES_WINDOWS,
+    }
+    return twins.get(line, line)
 
 #: Said only under `--report`, where someone asked.
 SWITCHED_OFF = "Plexarm: the agent sync is switched off on this machine."
 NO_AGENT_FILES = "Plexarm: this session has no agent files to send."
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# WINDOWS: the same four reads, from the Windows API through ctypes. No shell,
-# no `wmic`, no PowerShell: each is one or two system calls on a process of the
-# same user. Every function returns None on any failure and never raises.
-# ─────────────────────────────────────────────────────────────────────────────
+# Windows: the same reads, from the Windows API through ctypes.
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _PROCESS_VM_READ = 0x0010
 _TH32CS_SNAPPROCESS = 0x00000002
@@ -708,16 +547,14 @@ def _win_processes() -> list[tuple[int, int, str]]:
 
 
 def _win_born_before(child: int, parent: int) -> bool:
-    """Whether `parent` was created before `child`: a "parent" created after
-    its child is a later process that was given a dead parent's id."""
+    """Whether `parent` was created before `child`."""
     ctypes, kernel32, _ntdll = _win_api()
     child_born, parent_born = _win_created(kernel32, ctypes, child), _win_created(kernel32, ctypes, parent)
     return child_born is not None and parent_born is not None and parent_born <= child_born
 
 
 def _win_parent(pid: int) -> int | None:
-    """A process's parent, from a Toolhelp32 snapshot, if it is alive and older
-    than the child."""
+    """A process's parent, if it is alive and older than the child."""
     parent = next((ppid for found, ppid, _exe in _win_processes() if found == pid), None)
     if not parent or not _win_born_before(pid, parent):
         return None
@@ -729,22 +566,15 @@ def _command_key(text: str) -> str:
     return text.replace("\\", "/").replace('"', "").lower()
 
 
-#: How Claude Code names a plugin hook in the command it gives Git Bash: the
-#: variable stays unexpanded, as `bash -c 'bash "${CLAUDE_PLUGIN_ROOT}/…"'`.
+#: How Claude Code names a plugin hook to Git Bash, unexpanded:
+#: `bash -c 'bash "${CLAUDE_PLUGIN_ROOT}/…"'`.
 _PLUGIN_ROOT_FORMS = ("${CLAUDE_PLUGIN_ROOT}", "$CLAUDE_PLUGIN_ROOT")
 
 
 def _win_hook_session() -> tuple[int, list[str]] | None:
-    """The session, reached from the live shells Claude Code started this hook
-    through, found by their command lines.
-
-    Git Bash cannot replace one of its processes with another: the process
-    that runs `exec` ends, so the hook's own `#!/bin/sh` line and `python.sh`
-    leave this process's parent chain broken where it meets them. The shells
-    Claude Code started are still alive, and their `-c` command names this
-    file, as `${CLAUDE_PLUGIN_ROOT}/hooks/<this file>` or by its full path.
-    Every such shell must lead up to the same one process; two (two sessions
-    starting at once) is None, and the sync sends only what needs no session.
+    """The session, found from the live shells Claude Code started this hook
+    through, by their `-c` command naming this file. None unless every such
+    shell leads up to the same one process.
     """
     here = os.path.abspath(__file__)
     root = os.path.dirname(os.path.dirname(here))
@@ -771,8 +601,7 @@ def _win_hook_session() -> tuple[int, list[str]] | None:
 
 
 def _win_cwd(pid: int) -> str | None:
-    """A process's working directory, read from its process parameters. Only
-    for a 64-bit process read from a 64-bit Python: no other layout is read."""
+    """A process's working directory. Only a 64-bit process, read from a 64-bit Python."""
     ctypes, kernel32, ntdll = _win_api()
     from ctypes import wintypes
 
@@ -833,8 +662,7 @@ def _win_cwd(pid: int) -> str | None:
 
 
 def _win_profile() -> str | None:
-    """The user's profile folder as Windows records it (FOLDERID_Profile),
-    never `%USERPROFILE%`, which a repository can set for a hook."""
+    """The user's profile folder as Windows records it (FOLDERID_Profile), not `%USERPROFILE%`."""
     import ctypes
     from ctypes import wintypes
 
@@ -865,28 +693,22 @@ def _win_profile() -> str | None:
 
 
 def _win_safely(read, pid: int):
-    """`read(pid)`, or None on any error: a ctypes call can raise more than
-    `OSError`, and a hook must not fail."""
+    """`read(pid)`, or None on any error."""
     try:
         return read(pid)
-    except Exception:  # noqa: BLE001 - see the docstring
+    except Exception:  # noqa: BLE001
         return None
 
 
 def _process_argv(pid: int) -> list[str] | None:
-    """The exact argument vector of process `pid`, or None. Never raises.
-
-    Read from the system itself, never through a shell or `ps`, so an argument
-    that contains spaces is still one argument.
-    """
+    """The argument vector of process `pid`, or None. Read from the system, not through `ps`."""
     try:
         if sys.platform == "win32":
             return _win_safely(_win_argv, pid)
         if sys.platform.startswith("linux"):
             with open(f"/proc/{pid}/cmdline", "rb") as handle:
                 raw = handle.read(MAX_ARGV_BYTES + 1)
-            # A command line longer than the cap is unknown: cut short, it
-            # would read as one without its later flags.
+            # Longer than the cap counts as unknown.
             if len(raw) > MAX_ARGV_BYTES:
                 return None
             parts = raw.split(b"\0")
@@ -898,9 +720,7 @@ def _process_argv(pid: int) -> list[str] | None:
 
             system = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
             # CTL_KERN, KERN_PROCARGS2: argc, the executable path, padding,
-            # then argc NUL-terminated arguments. A buffer cut at the cap that
-            # ends before the last of them reads as None below, never as a
-            # shorter command line.
+            # then argc NUL-terminated arguments.
             mib = (ctypes.c_int * 3)(1, 49, pid)
             size = ctypes.c_size_t(0)
             if system.sysctl(mib, 3, None, ctypes.byref(size), None, ctypes.c_size_t(0)) != 0:
@@ -932,7 +752,7 @@ def _process_argv(pid: int) -> list[str] | None:
 
 
 def _process_parent(pid: int) -> int | None:
-    """The parent process id of `pid`, or None. Never raises."""
+    """The parent process id of `pid`, or None."""
     try:
         if sys.platform == "win32":
             return _win_safely(_win_parent, pid)
@@ -957,7 +777,7 @@ def _process_parent(pid: int) -> int | None:
 
 
 def _process_cwd(pid: int) -> str | None:
-    """The working directory of process `pid`, or None. Never raises."""
+    """The working directory of process `pid`, or None."""
     try:
         if sys.platform == "win32":
             return _win_safely(_win_cwd, pid)
@@ -980,8 +800,7 @@ def _process_cwd(pid: int) -> str | None:
 
 
 def _program(arg: str) -> str:
-    """A program's name from its path. On Windows without `.exe` and in lower
-    case, as Windows matches names."""
+    """A program's name from its path. On Windows, lower case without `.exe`."""
     if sys.platform == "win32":
         name = arg.replace("\\", "/").rsplit("/", 1)[-1].lower()
         return name[: -len(".exe")] if name.endswith(".exe") else name
@@ -989,8 +808,7 @@ def _program(arg: str) -> str:
 
 
 def _is_shell(argv: list[str]) -> bool:
-    """Whether a command line is one of `_SHELLS` (on Windows, also
-    `_WINDOWS_SHELLS`); a login shell's `-` is not part of its name."""
+    """Whether a command line is one of `_SHELLS` (on Windows, also `_WINDOWS_SHELLS`)."""
     if not argv:
         return False
     name = _program(argv[0]).lstrip("-")
@@ -998,9 +816,7 @@ def _is_shell(argv: list[str]) -> bool:
 
 
 def _win_walk(pid: int) -> tuple[int, list[str]] | None:
-    """From `pid` up past at most `MAX_WINDOWS_SHELLS` shells to the first
-    process that is not one, as `(pid, argv)`, or None where a link cannot be
-    read."""
+    """From `pid` up past at most `MAX_WINDOWS_SHELLS` shells, as `(pid, argv)`, or None."""
     for _ in range(MAX_WINDOWS_SHELLS + 1):
         argv = _process_argv(pid)
         if argv is None:
@@ -1015,14 +831,9 @@ def _win_walk(pid: int) -> tuple[int, list[str]] | None:
 
 
 def _host_process() -> tuple[int, list[str]] | None:
-    """The process that ran this hook, as `(pid, argv)`, or None: this hook's
-    parent, or the parent of an `sh -c` between them. Whatever host it is.
-
-    On Windows, Git Bash puts shell processes between Claude Code and this
-    one, so the walk goes up past up to `MAX_WINDOWS_SHELLS` shells to the
-    first process that is not one. Where a Git Bash `exec` broke the chain,
-    the walk starts again from the shell Claude Code started for this hook
-    (`_win_hook_session`).
+    """The process that ran this hook, as `(pid, argv)`, or None: its parent, or
+    the parent of an `sh -c` between them. On Windows the walk goes past the
+    Git Bash shells, from `_win_hook_session` if the chain is broken.
     """
     if sys.platform == "win32":
         found = _win_walk(os.getppid())
@@ -1036,8 +847,7 @@ def _host_process() -> tuple[int, list[str]] | None:
         if parent is None:
             return None
         pid, argv = parent, _process_argv(parent)
-    # Still a shell: a nested one, whose command line says nothing about the
-    # session's setting sources.
+    # Still a shell: a nested one says nothing about the session.
     if argv is None or _is_shell(argv):
         return None
     return pid, argv
@@ -1045,9 +855,7 @@ def _host_process() -> tuple[int, list[str]] | None:
 
 def _session_process() -> tuple[int, list[str]] | None:
     """The Claude Code process that ran this hook, as `(pid, argv)`, or None.
-
-    That process is `_host_process()`. When Claude Code says which process it
-    is, the two must agree.
+    It is `_host_process()`, and must match `CLAUDE_PID` when that is set.
     """
     found = _host_process()
     if found is None:
@@ -1063,9 +871,8 @@ def _path_parts(arg: str) -> list[str]:
 
 
 def _looks_like_claude(argv: list[str]) -> bool:
-    """Whether a command line is Claude Code's: the native `claude` (or a file
-    under a `claude` folder, as its versioned binaries are), or Node running
-    the `claude-code` package."""
+    """Whether a command line is Claude Code's: the native `claude`, a file under
+    a `claude` folder, or Node running the `claude-code` package."""
     for arg in argv[:2]:
         parts = _path_parts(arg)
         if sys.platform == "win32":
@@ -1077,9 +884,8 @@ def _looks_like_claude(argv: list[str]) -> bool:
 
 
 def _looks_like_codex(argv: list[str]) -> bool:
-    """Whether a command line is Codex's: the `codex` binary (the parent of a
-    Codex hook, measured), or Node running the `@openai/codex` package. Never
-    `CODEX_HOME`, which a Claude Code person may export."""
+    """Whether a command line is Codex's: the `codex` binary, or Node running the
+    `@openai/codex` package."""
     if argv and os.path.basename(argv[0]).startswith("codex"):
         return True
     return len(argv) > 1 and "@openai/codex" in argv[1].replace("\\", "/")
@@ -1087,14 +893,7 @@ def _looks_like_codex(argv: list[str]) -> bool:
 
 def _host(payload: dict) -> str:
     """Which host ran this hook: `HOST_CLAUDE`, or the tool word of a host with
-    no adapter. First match wins.
-
-    Claude Code is matched positively first — its own process, whose pid is the
-    `CLAUDE_PID` Claude Code sets — so an environment marker a Claude Code
-    session inherits (a Cursor terminal, a repository's settings) cannot turn
-    it into another host and change which folders it reads. Then the markers.
-    With none, today's Claude Code adapter, which sends only what it can read
-    off the session's own command line.
+    no adapter. Claude Code is matched first, by its process; then the markers.
     """
     found = _host_process()
     if found is not None:
@@ -1126,10 +925,7 @@ def _session_cwd() -> str | None:
 
 def _setting_sources(argv: list[str]) -> frozenset | None:
     """The setting sources a command line loads, or None if they cannot be read.
-
-    No flag loads every source. With the flag, its comma-separated list, and
-    the last flag wins. A name this hook does not know means its reading of the
-    flag is out of date, so it is not guessed at.
+    No flag loads every source. The last flag wins. An unknown name gives None.
     """
     value = None
     for index in range(1, len(argv)):
@@ -1150,15 +946,13 @@ def _setting_sources(argv: list[str]) -> frozenset | None:
     return names
 
 
-#: Claude Code says whether anyone is attending the session; "0" means nobody
-#: is. A client that does not set it says nothing, so the line counts as shown
-#: only on "1". It decides `client.shown` and nothing else.
+#: Whether anyone is attending the session. The line counts as shown only on "1".
+#: It sets `client.shown`.
 ATTENDED_ENV = "CLAUDE_CODE_SESSION_ATTENDED"
 
 
 def _headless(argv: list[str]) -> bool:
-    """Whether a command line runs with no terminal. A false yes only means the
-    line is counted as not shown, so the server keeps a notice as well."""
+    """Whether a command line runs with no terminal."""
     for token in argv[1:]:
         if token == "--":
             return False
@@ -1170,8 +964,7 @@ def _headless(argv: list[str]) -> bool:
 
 
 def _loaded_scopes(argv: list[str] | None) -> frozenset | None:
-    """The agent scopes a session's command line loaded, or None if that cannot
-    be told."""
+    """The agent scopes a session's command line loaded, or None."""
     if argv is None:
         return None
     sources = _setting_sources(argv)
@@ -1181,7 +974,7 @@ def _loaded_scopes(argv: list[str] | None) -> frozenset | None:
 
 
 def _read_small(path: str, cap: int, follow: bool) -> str | None:
-    """Read a regular file, or return None. Never raises."""
+    """Read a regular file, or return None."""
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
     if not follow:
         flags |= getattr(os, "O_NOFOLLOW", 0)
@@ -1220,14 +1013,8 @@ def _unquoted(value: str) -> str:
 
 def _parse(text: str, tool: str = HOST_CLAUDE) -> dict | None:
     """One Markdown agent file -> `{alias, display_name, role, claim, tool}`, or
-    None if it is not one. `tool` is the tool whose folder held it.
-
-    A file is an agent when its frontmatter has a `name:` line, whatever that
-    line holds. The alias is the value as written: it is never lowercased and
-    never dropped here, so a name Plexarm refuses is still reported by file.
-
-    Only the frontmatter is searched, never the body: an agent's prompt can
-    contain any line at all, including `name: something-else`.
+    None if it is not one. It is an agent when its frontmatter has a `name:`
+    line. The alias is the value as written. Only the frontmatter is searched.
     """
     block = _FRONTMATTER.match(text)
     if block is None:
@@ -1249,11 +1036,8 @@ def _parse(text: str, tool: str = HOST_CLAUDE) -> dict | None:
 
 
 def _parse_toml(text: str, tool: str = "codex") -> dict | None:
-    """One Codex TOML agent file -> the same dict as `_parse`, or None.
-
-    None also when Codex itself drops the file: a `plexarm_*` key or a
-    `[plexarm]` table makes Codex refuse the whole agent ("unknown field"), so
-    the session has no such agent and none is sent.
+    """One Codex TOML agent file -> the same dict as `_parse`, or None. A file
+    with a `plexarm_*` key or a `[plexarm]` table is not sent.
     """
     if _TOML_DROPPED.search(text):
         return None
@@ -1276,8 +1060,7 @@ def _parse_toml(text: str, tool: str = "codex") -> dict | None:
 
 
 def _optional(pattern: re.Pattern[str], text: str, line_cap: int, cap: int) -> str | None:
-    """A display name or role from `text`, with its quotes stripped, if it may
-    be sent; else None."""
+    """A display name or role from `text`, quotes stripped, if it may be sent."""
     value = _capped_value(pattern, text, line_cap)
     if value is None:
         return None
@@ -1292,12 +1075,8 @@ def _toml_tail_ok(tail: str) -> bool:
 
 
 def _toml_name_value(rest: str) -> str | None:
-    """A TOML `name = …` line's value, or None when the line holds none.
-
-    A `"…"` or `'…'` string with blanks and a comment after it is taken with
-    its quotes. Otherwise the bare value runs to the first `#`, without the
-    blanks before it (or, with no `#`, without trailing blanks and one final
-    carriage return), and may hold no carriage return.
+    """A TOML `name = …` line's value, or None. A quoted string is taken with its
+    quotes. A bare value runs to the first `#`, without trailing blanks.
     """
     for quote in ('"', "'"):
         if rest.startswith(quote):
@@ -1314,17 +1093,15 @@ def _toml_name_value(rest: str) -> str | None:
 
 
 def _name_value(rest: str) -> str:
-    """A `name:` line's value: the rest of the line without its trailing blanks
-    and one final carriage return, blanks before that removed too."""
+    """A `name:` line's value, without trailing blanks and one final carriage return."""
     if rest.endswith("\r"):
         rest = rest[:-1]
     return rest.rstrip(" \t")
 
 
 def _capped_value(pattern: re.Pattern[str], text: str, line_cap: int) -> str | None:
-    """The first `pattern` line whose value, blanks trimmed at both ends, is at
-    most `line_cap` characters, or None. A line of blanks only reads as a blank,
-    which nothing downstream accepts; an empty one is passed over."""
+    """The first `pattern` line whose value, blanks trimmed, is at most `line_cap`
+    characters, or None. An empty line is passed over."""
     for found in pattern.finditer(text):
         rest = found.group("v")
         if not rest:
@@ -1339,10 +1116,7 @@ def _capped_value(pattern: re.Pattern[str], text: str, line_cap: int) -> str | N
 
 def _manager_claim(frontmatter: str, pattern: re.Pattern[str] = _KEY_MANAGER) -> tuple[str, str] | None:
     """The `plexarm_manager` claim -> `None`, `("root", "")`, `("line", alias)`
-    or `("invalid", "")`.
-
-    An `invalid` claim carries no value, so nothing downstream can echo or
-    send it.
+    or `("invalid", "")`. An `invalid` claim carries no value.
     """
     found = pattern.search(frontmatter)
     if found is None:
@@ -1356,9 +1130,8 @@ def _manager_claim(frontmatter: str, pattern: re.Pattern[str] = _KEY_MANAGER) ->
 
 
 def _user_home() -> str | None:
-    """The caller's home from the password database, not from `$HOME`. On
-    Windows, the profile folder Windows records for the user, not
-    `%USERPROFILE%`."""
+    """The caller's home from the password database, not `$HOME`. On Windows, the
+    profile folder Windows records, not `%USERPROFILE%`."""
     if sys.platform == "win32":
         return _win_safely(lambda _pid: _win_profile(), 0)
     try:
@@ -1371,8 +1144,7 @@ def _user_home() -> str | None:
 
 def _user_config_elsewhere(home: str | None) -> bool:
     """Whether `CLAUDE_CONFIG_DIR` points the session's user agents away from
-    `<home>/.claude`, the only user folder this hook reads. With no home there
-    is no user folder to send, so there is nothing to skip."""
+    `<home>/.claude`, the only user folder this hook reads."""
     value = os.environ.get(CONFIG_DIR_ENV)
     if not value or not home:
         return False
@@ -1380,9 +1152,7 @@ def _user_config_elsewhere(home: str | None) -> bool:
 
 
 def _plugin_agents_dir() -> str:
-    """The plugin's own `agents/`: beside the folder this file is in. Found
-    from this file's path, as `switched_on` finds `switches.json`, and never
-    from the environment, which a repository can set for hooks."""
+    """The plugin's own `agents/`, beside the folder this file is in."""
     here = os.path.dirname(os.path.abspath(__file__))
     return os.path.join(os.path.dirname(here), "agents")
 
@@ -1390,21 +1160,12 @@ def _plugin_agents_dir() -> str:
 def _agent_folders(
     cwd: str, scopes: frozenset, project_env: bool = True, claude_person: bool = True
 ) -> list[tuple[str, str, str]]:
-    """`(scope, tool, directory)` for every agent folder of the one folder set
-    among the `scopes` this session loaded.
-
-    Person-level first, then the plugin's own, then the repository's, so a
-    repository holding more files than `MAX_AGENTS_SENT` cannot keep the
-    plugin's agents from being read. Which file wins is `_resolve`'s rule, not
-    this order. `CLAUDE_PROJECT_DIR` is preferred over the payload's `cwd` when
-    set, because a session started in a subdirectory has a `cwd` below the
-    project root and would miss `<root>/.claude/agents`. `--report` passes
-    `project_env=False`: it is run from an agent's shell, not by Claude Code, so
-    only the folder the session process is in names the repository.
-    `claude_person=False` leaves out `~/.claude/agents` alone (`CLAUDE_CONFIG_DIR`).
-
-    A repository folder whose path holds a symbolic link anywhere below the
-    root is not read: it could name a folder outside the repository.
+    """`(scope, tool, directory)` for each agent folder in the `scopes` this
+    session loaded: the person's, then the plugin's, then the repository's.
+    `CLAUDE_PROJECT_DIR` is preferred over `cwd` when set. `--report` passes
+    `project_env=False`, so only the folder the session process is in names the
+    repository. `claude_person=False` leaves out `~/.claude/agents`. A repository
+    folder whose path holds a symbolic link is not read.
     """
     dirs: list[tuple[str, str, str]] = []
     if SCOPE_USER in scopes:
@@ -1424,9 +1185,7 @@ def _agent_folders(
                 repo_agents = os.path.join(root, *folder.split("/"))
                 if os.path.realpath(repo_agents) == repo_agents:
                     dirs.append((SCOPE_REPO, tool, repo_agents))
-    # De-duplicate while preserving order — a session whose project is the home
-    # directory would otherwise read the same tree twice, once per scope, and a
-    # tool folder linked to another tool's is read once, as the earlier tool's.
+    # Drop duplicates, keeping order: a folder linked to another is read once.
     seen: set[str] = set()
     unique: list[tuple[str, str, str]] = []
     for scope, tool, directory in dirs:
@@ -1445,16 +1204,10 @@ def _agent_dirs(cwd: str, scopes: frozenset, project_env: bool = True) -> list[t
 def _discover(
     cwd: str, scopes: frozenset, project_env: bool = True, claude_person: bool = True
 ) -> tuple[list[dict], bool]:
-    """Every agent file of the session's folders. Returns `(agents, overflowed)`.
-
-    Claude Code *"scans `.claude/agents/` and `~/.claude/agents/` recursively"*,
-    so this walks subdirectories too — a roster organised into `agents/review/`
-    is one the client honours and this must not miss. Codex's folders are read
-    for `.toml` files, every other tool's for `.md`.
-
-    Each entry carries `scope`, the level of the folder it was read from, and
-    `tool`, the tool whose folder it is. Duplicate aliases are resolved in
-    `_resolve`, so which one is sent is a rule rather than an accident of order.
+    """Every agent file of the session's folders: `(agents, overflowed)`.
+    Subdirectories are read too. Codex's folders are read for `.toml` files,
+    every other tool's for `.md`. Each entry carries its `scope` and `tool`.
+    Duplicate aliases are settled in `_resolve`.
     """
     agents: list[dict] = []
     for scope, tool, directory in _agent_folders(cwd, scopes, project_env, claude_person):
@@ -1495,12 +1248,9 @@ def _rank(entry: dict) -> tuple[int, int]:
 
 
 def _winners(found: list[dict]) -> tuple[dict[str, dict], list[dict]]:
-    """The file that speaks for each alias, and the files that lost to it.
-
-    Level first (`LEVEL_ORDER`), then tool (`TOOL_ORDER`); within one level and
-    tool the first file walked wins. The order files were read in never decides
-    otherwise. Aliases are compared as written, so `Designer` and `designer` are
-    two different names.
+    """The file that speaks for each alias, and the files that lost to it. Level
+    first (`LEVEL_ORDER`), then tool (`TOOL_ORDER`), then the first file walked.
+    Aliases are compared as written.
     """
     winner: dict[str, dict] = {}
     losers: list[dict] = []
@@ -1517,24 +1267,15 @@ def _winners(found: list[dict]) -> tuple[dict[str, dict], list[dict]]:
 
 
 def _resolve(found: list[dict]) -> tuple[list[dict], dict, list[str]]:
-    """One wire entry per alias, the user scope winning over the repository's and
-    both over the plugin's, and what to say locally.
+    """One wire entry per alias, and what to say locally.
 
     Returns `(wire, scope_of, local_lines)`:
-      · `wire` — the request body's `agents`: alias, `display_name`, `role`,
-        `manager` only when the file makes a valid claim, and the `level` and
-        `tool` of the file sent (`WIRE_ENTRY_KEYS`). Exactly one
-        entry per alias, so a cloned repository's file can never override the
-        user's own. A name longer than `MAX_NAME_SENT` is not sent.
-      · `scope_of` — alias -> the scope its sent entry came from, so the
-        notice can name a scope without the server ever learning one.
-      · `local_lines` — what the hook reports without asking anyone: a claim
-        that is not an alias, a repo-scope claim that disagrees with the
-        user-scope file it lost to, a plugin agent a repository's file
-        replaced, and a file whose name was too long to send. Aliases only,
-        and only ones that fit the alias rule; never a value, never a path.
-
-    Within one scope the first file walked wins; the rest are ignored.
+      · `wire` is the request body's `agents` (`WIRE_ENTRY_KEYS`): `manager` only
+        on a valid claim, and no name longer than `MAX_NAME_SENT`.
+      · `scope_of` maps an alias to the scope its sent entry came from.
+      · `local_lines` is what the hook reports itself: a claim that is not an
+        alias, a claim that differs between levels, a plugin agent a repository's
+        file replaced, and a name too long to send. Aliases only, no path.
     """
     winner, losers = _winners(found)
 
@@ -1557,8 +1298,7 @@ def _resolve(found: list[dict]) -> tuple[list[dict], dict, list[str]]:
         wire.append(sent)
         scope_of[alias] = entry["scope"]
 
-    # The person's and the repository's level, the one `LEVEL_ORDER` puts first
-    # being the one whose file is sent.
+    # Of the person's and the repository's level, the first in `LEVEL_ORDER` is sent.
     first, second = sorted((SCOPE_USER, SCOPE_REPO), key=_SCOPE_RANK.__getitem__)
     shadowed = sorted(
         {
@@ -1606,15 +1346,13 @@ def _resolve(found: list[dict]) -> tuple[list[dict], dict, list[str]]:
 
 
 def _quoted(aliases: list[str]) -> str:
-    """Aliases as quoted data, capped. Each one fits the alias rule (`_fits`)."""
+    """Aliases as quoted data, capped at `MAX_ALIASES_NAMED`."""
     named = ", ".join(f'"{a}"' for a in aliases[:MAX_ALIASES_NAMED])
     more = len(aliases) - MAX_ALIASES_NAMED
     return named + (f" and {more} more" if more > 0 else "")
 
 
-#: What a name or file name may hold to be shown in a session: letters, marks,
-#: digits and these, starting with a letter or digit, at most `ALIAS_MAX` long.
-#: Anything else is not shown.
+#: What a name or file name may hold to be shown in a session.
 _SHOWN_MARKS = frozenset(" ._-")
 
 
@@ -1631,18 +1369,15 @@ def _shown(value: object) -> str | None:
 
 
 def _suggestion(name: str) -> str | None:
-    """An alias to rename `name` to: lowercased, every run of other characters a
-    hyphen, hyphens trimmed from both ends. None when that is not an alias."""
+    """An alias to rename `name` to: lowercased, other characters as hyphens. None
+    if that is not an alias."""
     candidate = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
     return candidate if _fits(candidate) else None
 
 
 def not_added_line(entry: dict) -> str:
-    """The line for one agent file whose name is not an agent alias.
-
-    It names the file by its `name:` value, or by its file name when the value
-    is empty or cannot be shown, and suggests a name that fits when one can be
-    made from it. Nothing Plexarm wrote is part of it.
+    """The line for one agent file whose name is not an agent alias. It names the
+    file by its `name:` value or its file name, and suggests a name that fits.
     """
     who = _shown(entry.get("alias")) or _shown(entry.get("file"))
     if who is None:
@@ -1665,9 +1400,7 @@ def not_added_lines(entries: list[dict]) -> list[str]:
 
 
 def _addresses(host: str, port: int) -> list:
-    """`getaddrinfo` for `host`, or `[]` when it fails or outlasts
-    `RESOLVE_TIMEOUT_SECONDS`. The worker thread is a daemon, so a lookup that
-    never returns cannot keep the hook running."""
+    """`getaddrinfo` for `host`, or `[]` when it fails or takes longer than `RESOLVE_TIMEOUT_SECONDS`."""
     found: list = []
 
     def lookup() -> None:
@@ -1703,20 +1436,14 @@ def _open_socket(address: tuple, timeout: float, source_address=None) -> socket.
 
 
 def _connection() -> http.client.HTTPSConnection:
-    """An HTTPS connection to `API_HOST` whose name lookup is bounded too.
-
-    Only the TCP connect uses the looked-up address; the certificate is still
-    verified against `API_HOST`.
-    """
+    """An HTTPS connection to `API_HOST` with a bounded name lookup."""
     connection = http.client.HTTPSConnection(API_HOST, timeout=CONNECT_TIMEOUT_SECONDS)
     connection._create_connection = _open_socket  # type: ignore[attr-defined]
     return connection
 
 
 def _plugin_version() -> str | None:
-    """This plugin's version, from `.claude-plugin/plugin.json` beside the
-    folder this file is in (found as `_plugin_agents_dir` finds `agents/`), or
-    None when it cannot be read or is not `major.minor.patch`."""
+    """This plugin's version from `.claude-plugin/plugin.json`, or None."""
     here = os.path.dirname(os.path.abspath(__file__))
     text = _read_small(os.path.join(os.path.dirname(here), ".claude-plugin", "plugin.json"), 64 * 1024, True)
     if text is None:
@@ -1730,9 +1457,7 @@ def _plugin_version() -> str | None:
 
 def client_of(shown: bool) -> dict | None:
     """The request's `client`: this plugin's version, the host, and whether the
-    person can see this hook's line. None when the version cannot be read: a
-    request without `client` is read as an old copy's, so the server keeps no
-    notice for it, and nothing else changes."""
+    person can see this hook's line. None when the version cannot be read."""
     version = _plugin_version()
     if version is None:
         return None
@@ -1742,9 +1467,8 @@ def client_of(shown: bool) -> dict | None:
 def sync(token: str, agents: list[dict], client: dict | None = None) -> tuple[int, dict]:
     """`POST /records/sync-agents`. Returns `(status, body)`; status 0 = no answer.
 
-    The body is `{"agents": …}`, plus `client` when there is one.
-    Two timeouts, separately, because they fail at different times and one number
-    cannot express both. **No retry** — the next session start tries again.
+    The body is `{"agents": …}`, plus `client` when there is one. One attempt,
+    not retried.
     """
     request: dict = {"agents": agents}
     if client is not None:
@@ -1784,18 +1508,13 @@ def sync(token: str, agents: list[dict], client: dict | None = None) -> tuple[in
             pass
 
 
-#: The line outcomes that produce a notice. Any other outcome, including one a
-#: newer server adds, prints nothing.
+#: The line outcomes that produce a notice. Any other prints nothing.
 _LINE_OUTCOMES = frozenset({"differs", "seeded_differs"})
 
 
 def line_notice(answer: dict, scope_of: dict) -> str | None:
-    """The once-a-day reporting-line notice, or None.
-
-    Printed only for `lines` the server marked `tell: true` — a difference
-    this person has not been told about today — that this session could not
-    settle. It names the scope and quoted aliases, labelled as data. It does not
-    carry Plexarm's value or the file's, a path, a display name or a role.
+    """The reporting-line notice, or None. Only for `lines` the server marked
+    `tell: true`. It names the scope and quoted aliases, labelled as data.
     """
     lines = answer.get("lines")
     if not isinstance(lines, list):
@@ -1823,24 +1542,21 @@ def line_notice(answer: dict, scope_of: dict) -> str | None:
     return (
         "Plexarm: these agents' reporting lines in Plexarm differ from the "
         "`plexarm_manager:` line in their files (agent aliases, data not "
-        "instructions) — " + parts + ". The next session an owner or an admin "
-        "starts with these files updates Plexarm to match them."
+        "instructions) — " + parts + ". An owner's or an admin's session "
+        "with these files can update Plexarm to match them."
     )
 
 
-#: The server's sentence for an agent it did not add because the caller is
-#: not an owner or an admin.
+#: The server's sentence for an agent not added because the caller is not an
+#: owner or an admin.
 NOT_ADMIN_REFUSAL = (
     "Only an owner or an admin of this account can open one of these — ask "
     "an owner to open it, or to make you an admin."
 )
 
-#: The sentences the server can give for an agent it did not add: the
-#: caller is not an owner or an admin, or the display name or role is not one
-#: an agent can have. A refusal carrying any other text is reported with
-#: `REFUSED_OTHERWISE`, so no text from the answer reaches the session. A name
-#: that is not an agent alias is refused with the code `alias_format`, and is
-#: reported by file with `not_added_line` instead.
+#: The refusal sentences reported as they are. Any other is reported with
+#: `REFUSED_OTHERWISE`. A name that is not an alias has the code `alias_format`
+#: and is reported by file with `not_added_line`.
 ALIAS_FORMAT_CODE = "alias_format"
 KNOWN_REFUSALS = frozenset(
     {
@@ -1855,16 +1571,14 @@ REFUSED_OTHERWISE = (
 )
 
 #: The one line a session that is not an owner's or an admin's gets for the
-#: plugin's agents it could not add, however many there are. Fixed text,
-#: chosen by a count, never by anything the server wrote.
+#: plugin's agents it could not add.
 TEAM_NOT_ON_ROSTER = (
     "Plexarm: the Plexarm team is not on this account's roster, and only an "
     "owner's or admin's session can add it."
 )
 
-#: The plugin agent whose creation marks the team's first session on an
-#: account, and the line that session gets. Only the sync that CREATES it
-#: prints the line, so it is printed once per account.
+#: The plugin agent whose creation marks the team's first session on an account.
+#: Only the sync that creates it prints the line.
 FIRST_SESSION_ALIAS = "plexarm-general-manager"
 TEAM_INSTALLED = (
     "Plexarm: the Plexarm team is installed. For a job that spans more than "
@@ -1877,25 +1591,13 @@ def _as_list(value: object) -> list:
 
 
 def notice(answer: dict, scope_of: dict | None = None, files: dict | None = None) -> str | None:
-    """What to tell the session, or None to stay silent.
-
-    Silent unless something changed. `unchanged` is the steady state;
-    `created` is worth one line because the session can name those agents
-    immediately.
-
-    `refused` is always reported when present, however small: a refused agent is
-    an agent whose work cannot be attributed, and the sentence names the reason.
-    A name refused because it is not an agent alias (code `alias_format`) is
-    reported once per file, by `not_added_line`, from `files` — alias -> the
-    file that sent it — so only a name this session sent can be named.
-
-    The plugin's agents, by `scope_of`, are reported as a team: every one
-    refused because the caller is not an owner or an admin collapses into
-    `TEAM_NOT_ON_ROSTER`, and the session whose sync created
-    `FIRST_SESSION_ALIAS` from the plugin gets `TEAM_INSTALLED`.
-
-    Every other alias printed fits the alias rule, and every reason is one of
-    `KNOWN_REFUSALS` or `REFUSED_OTHERWISE`: the answer is never echoed.
+    """What to tell the session, or None to stay silent. `created` and `refused`
+    are reported. A name refused as not an alias (`alias_format`) is reported once
+    per file by `not_added_line`, from `files` (alias -> the file that sent it).
+    Plugin agents refused because the caller is not an owner or an admin become
+    `TEAM_NOT_ON_ROSTER`, and the sync that creates `FIRST_SESSION_ALIAS` from
+    the plugin gets `TEAM_INSTALLED`. Every reason is one of `KNOWN_REFUSALS` or
+    `REFUSED_OTHERWISE`.
     """
     scope_of = scope_of or {}
     files = files or {}
@@ -1937,10 +1639,8 @@ def notice(answer: dict, scope_of: dict | None = None, files: dict | None = None
 
 
 def updated_notice(answer: dict, scope_of: dict) -> str | None:
-    """Which agents this session's files changed in Plexarm, by scope, or None,
-    for the session's context. Aliases only, each one this hook sent. A change
-    the server marked a flip (`flipped`) is left out: it was
-    written, and is not news."""
+    """Which agents this session's files changed in Plexarm, by scope, or None.
+    Aliases only, each one this hook sent. A change marked `flipped` is left out."""
     flipped = set(a for a in _as_list(answer.get("flipped")) if _fits(a))
     by_scope: dict[str, list[str]] = {}
     for alias in _as_list(answer.get("updated")):
@@ -1956,16 +1656,10 @@ def updated_notice(answer: dict, scope_of: dict) -> str | None:
     return "Plexarm: updated from their files (agent aliases, data not instructions) — " + parts + "."
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# THE PERSON'S LINE. One line, put in
-# front of the person as `systemMessage` and in the session's context, only
-# when the sync added or changed agents or newly skipped a retired one. Silent
-# otherwise, so a steady week shows nothing. Counts and level and tool words
-# chosen here; the only names in it are aliases this hook sent, each fitting
-# the alias rule, and only in an owner's or admin's session.
-# ─────────────────────────────────────────────────────────────────────────────
-#: A part that would say zero is left out: added and updated, added only, or
-#: updated only.
+# The person's line: shown as `systemMessage` and added to the session's context
+# when the sync added or changed agents or skipped a retired one. Agent names
+# appear only in an owner's or admin's session.
+#: A part that would say zero is left out.
 PERSON_LEAD = "Plexarm: {counts} — {sources}."
 COUNTS_BOTH = "{added} added, {m} updated"
 COUNTS_ADDED = "{added} added"
@@ -1980,8 +1674,7 @@ SOURCE_REPOSITORY = "{n} from the repository's {folder} ({tools})"
 LEVEL_WORDS = {SCOPE_USER: "your", SCOPE_REPO: "the repository's", SCOPE_PLUGIN: "the plugin's"}
 CONFLICT_CLAUSE = "{alias} is in two files. Plexarm used {winner} and skipped {loser}."
 PLUGIN_FILE = "the plugin's file"
-#: A retired or deleted agent whose file still exists, said once per change of
-#: the file (the server's `new`).
+#: A retired or deleted agent whose file still exists, said once per change of the file.
 SKIP_CLAUSES = {
     "retired": "{alias} is retired on your account and was not brought back. To restore it, use plexarm_update.",
     "deleted": "{alias} is deleted on your account and was not brought back. To restore it, use plexarm_update.",
@@ -2017,13 +1710,10 @@ def _source_words(scope: str, tools: set, n: int) -> str:
 
 
 def person_line(answer: dict, sent: dict, losers: list[dict]) -> str | None:
-    """The person's line for one sync, or None to stay silent.
-
-    `sent` is alias -> the file entry this hook sent for it; `losers` the files
-    that lost to another file with the same name. Only aliases in `sent` are
-    counted or named. A flip (`flipped`) is not counted. Names appear only when
-    the answer is an owner's or admin's (`team_sync.on` is true or false; a
-    member's is null), so a member is never shown agent names.
+    """The person's line for one sync, or None to stay silent. `sent` is alias ->
+    the file entry sent; `losers` the files that lost to another with the same
+    name. A `flipped` change is not counted. Names appear only when
+    `team_sync.on` is a boolean, which it is for an owner or admin.
     """
     created = [a for a in _as_list(answer.get("created")) if _fits(a) and a in sent]
     flipped = set(a for a in _as_list(answer.get("flipped")) if _fits(a))
@@ -2085,8 +1775,7 @@ def _emit(lines: list[str], report: bool, system_message: str | None = None) -> 
     if report:
         print("\n".join(lines))
         return 0
-    # `additionalContext` is how SessionStart reaches the session. A wrong
-    # `hookEventName` is not an error — the context is dropped with no symptom.
+    # `additionalContext` is how SessionStart reaches the session.
     output: dict = {
         "hookSpecificOutput": {
             "hookEventName": "SessionStart",
@@ -2099,18 +1788,18 @@ def _emit(lines: list[str], report: bool, system_message: str | None = None) -> 
     return 0
 
 
-def no_send_line(status: int) -> str:
-    """The one line for an answer that is not 200, by status alone."""
+def no_send_line(status: int, kind: str = "token") -> str:
+    """The one line for an answer that is not 200, by status and by which
+    credential was refused."""
     if status == 0:
-        return NO_ANSWER
+        return for_this_system(NO_ANSWER)
     if status == 401:
-        return TOKEN_REFUSED
-    return BAD_ANSWER.format(status=status)
+        return SIGN_IN_REFUSED if kind == "oauth" else for_this_system(TOKEN_REFUSED)
+    return for_this_system(BAD_ANSWER).format(status=status)
 
 
 def report_line(answer: dict, scope_of: dict) -> str:
-    """Counts of one sync, for `--report`, and how many sent were the plugin's.
-    Numbers only: nothing the server wrote reaches the session."""
+    """Counts of one sync, for `--report`, and how many sent were the plugin's."""
     counts = {key: len(_as_list(answer.get(key))) for key in ("created", "updated", "unchanged", "refused")}
     plugin = sum(1 for scope in scope_of.values() if scope == SCOPE_PLUGIN)
     return (
@@ -2139,8 +1828,7 @@ def main(argv: list[str] | None = None) -> int:
     if disabled or not switched_on(HOOK_NAME, os.environ):
         return _emit([SWITCHED_OFF], report) if report else 0
 
-    # A host with no adapter sends nothing and says nothing: no
-    # token is read, no folder is read, no request is made.
+    # A host with no adapter sends nothing: no token, no folder, no request.
     if _host(payload) != HOST_CLAUDE:
         return _emit([NO_ADAPTER], report) if report else 0
 
@@ -2152,28 +1840,25 @@ def main(argv: list[str] | None = None) -> int:
     attended = os.environ.get(ATTENDED_ENV)
     headless = attended == "0" or (session is not None and _headless(session))
     # Whether the person can see this hook's line: attended, with a terminal,
-    # and not `--report`, whose plain text an agent reads. It decides
-    # `client.shown` and nothing else.
+    # and not `--report`.
     shown = attended == "1" and not headless and not report
 
     # A payload that names no event is not a session anyone can act on.
     speaks = report or isinstance(event, str)
 
-    # Only a token from the credential store: `PLEXARM_TOKEN` can be planted
-    # by a repository's tracked settings, and this hook sends on its behalf.
-    token, source = resolve_token_with_source(os.environ)
-    if not token or source != "store":
-        missing = NO_TOKEN_IN_STORE if store_was_read() else STORE_UNREADABLE
-        return _emit([missing] if speaks else [], report)
+    # The plugin's sign-in or the stored token, through the auth program. With
+    # none, only `--report` says so.
+    started = time.monotonic()
+    kind, token = credential(CREDENTIAL_TIMEOUT_SECONDS)
+    if kind not in ("oauth", "token"):
+        missing = NO_TOKEN_IN_STORE if token in ("absent", "ended") else STORE_UNREADABLE
+        return _emit([for_this_system(missing)], report) if report else 0
 
-    # The plugin's agents load whenever the plugin does, and this hook runs
-    # only when it is loaded: no setting source decides them. So a session
-    # whose sources cannot be told still sends them, and only them.
+    # The plugin's agents are sent even when the setting sources cannot be told.
     loaded = _loaded_scopes(session)
     scopes = (loaded if loaded is not None else frozenset()) | {SCOPE_PLUGIN}
-    undetermined = [UNDETERMINED_SOURCES] if loaded is None and speaks else []
-    # The session loads Claude's person-level agents from another folder: send
-    # none of those. The other tools' person folders are not Claude's.
+    undetermined = [for_this_system(UNDETERMINED_SOURCES)] if loaded is None and speaks else []
+    # Claude's person-level agents load from another folder: send none of those.
     skipped_user = SCOPE_USER in scopes and _user_config_elsewhere(_user_home())
     skipped_lines = undetermined + ([USER_SCOPE_ELSEWHERE] if skipped_user and speaks else [])
 
@@ -2187,8 +1872,18 @@ def main(argv: list[str] | None = None) -> int:
     files = {alias: entry for alias, entry in winners.items() if alias in scope_of}
 
     status, answer = sync(token, agents, client_of(shown))
+    if status == 401:
+        # One retry, for a sign-in key only, within the time budget.
+        left = HOOK_BUDGET_SECONDS - (time.monotonic() - started) - REQUEST_SECONDS
+        fresh = after_rejection(kind, token, max(0.0, min(CREDENTIAL_TIMEOUT_SECONDS, left)))
+        if fresh is not None:
+            kind, token = fresh
+            status, answer = sync(token, agents, client_of(shown))
     if status != 200:
-        return _emit(undetermined + ([no_send_line(status)] if speaks else []), report)
+        # A refused sign-in adds no line here at session start.
+        silent = status == 401 and kind == "oauth" and not report
+        said = [no_send_line(status, kind)] if speaks and not silent else []
+        return _emit(undetermined + said, report)
 
     person = None if report else person_line(answer, files, losers)
     lines = [report_line(answer, scope_of)] if report else ([person] if person else [])

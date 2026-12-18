@@ -1,28 +1,17 @@
 #!/bin/sh
-# Plexarm — the MCP Authorization header, minted at connect time from a
-# credential store you control. Claude Code runs this once per connect and uses
-# its stdout as the request headers (`headersHelper` in .mcp.json).
+# Plexarm — the MCP request headers. Claude Code runs this when it connects, and
+# again after the server refuses a credential (`headersHelper` in .mcp.json), and
+# uses its stdout as the headers. It prints one line of JSON and exits 0. With no
+# credential it prints `{}`.
 #
-# IT PRINTS ONE LINE OF JSON ON STDOUT AND NOTHING ELSE, AND IT ALWAYS EXITS 0.
-# Every path that cannot produce a real credential prints `{}`: no headers at
-# all. Claude Code then meets Plexarm's plain 401, finds the sign-in it
-# advertises, and shows that the server needs sign-in (/mcp, then Authenticate).
-# Sending any Authorization header here would switch that sign-in off: Claude
-# Code does not offer it while the helper supplies one.
-#
-# Where it looks, in order — the first non-empty answer wins:
-#   1. macOS Keychain        /usr/bin/security find-generic-password -s plexarm-api-token -w
-#   2. Linux Secret Service  /usr/bin/secret-tool lookup service plexarm-api-token
-#   3. A file                $HOME/.config/plexarm/token, mode 600 or 400, owned by you,
-#                            in a folder no other account can write to
-#
-# It never takes the token as an argument, never reads it from the environment,
-# never writes it anywhere, and never contacts the network.
-#
+# The credential comes from `plexarm-auth`, beside this file: the plugin's sign-in,
+# else a stored token (Keychain plexarm-api-token, secret-tool, or
+# $HOME/.config/plexarm/token). Beside a credential it also sends the plugin
+# version and a session key: a hash of Claude Code's process id and start time,
+# used to group one session's calls. It stops waiting for plexarm-auth after 7.5 s.
 PATH=/usr/bin:/bin; export PATH
 unset BASH_ENV ENV CDPATH
-# Space, tab, newline — written literally. `IFS=' \t\n'` in sh is a backslash,
-# a `t`, a backslash and an `n`, which is not what anybody means by it.
+# Space, tab, newline — written literally.
 IFS=' 	
 '
 case "${1-}" in
@@ -31,42 +20,20 @@ case "${1-}" in
 esac
 set -u
 
-# Which system this is. A Windows shell (Git Bash, MSYS, Cygwin) changes two
-# answers below: where the token file may live, and whether a session key is sent.
+# Which system this is. A Windows shell (Git Bash, MSYS, Cygwin) sends no session key.
 os=$(/usr/bin/uname -s 2>/dev/null) || os=$(/bin/uname -s 2>/dev/null) || os=
 
-# The home directory comes from the password database, not the environment.
-# A name the database cannot resolve leaves no file store, except under a
-# Windows shell: there a name can hold a space and the file is the only store,
-# so the HOME the client passed is kept.
-pw_home=
-me_name=$(/usr/bin/id -un 2>/dev/null) || me_name=
-case "$me_name" in
-  ''|*[!A-Za-z0-9._-]*) ;;
-  *) eval "pw_home=~$me_name" ;;
-esac
-case "$pw_home" in
-  /*) HOME=$pw_home; export HOME ;;
-  *)
-     case "$os" in
-       MINGW*|MSYS*|CYGWIN*) ;;
-       *) HOME= ;;
-     esac ;;
-esac
-
-# COMPILED IN. The destination is not a parameter and never becomes one.
+# Fixed in this file.
 ENDPOINT=https://api.plexarm.com/mcp
-SERVICE=plexarm-api-token
-TOKEN_FILE_SUFFIX=/.config/plexarm/token
 
-# Diagnostics go to stderr, which the client does not show, so nothing depends
-# on them. They are for a person running this helper by hand to diagnose it.
+# How long to wait for plexarm-auth before sending no header.
+AUTH_CAP=7.5
+
+# Diagnostics go to stderr.
 note() { printf 'plexarm: %s\n' "$1" >&2; }
 
-# The ONLY write to stdout in this file. `emit <token>` sends a real credential;
-# its second argument, when there is one, is the session key field built in
-# step 6 from 32 hex characters and nothing else. `emit ''` sends `{}`: no
-# header at all.
+# Prints the one line of JSON and exits. `emit <token> [extra headers]` sends the
+# credential. `emit ''` sends `{}`.
 emit() {
   case "${1-}" in
     '') set -- '' ;;
@@ -75,71 +42,58 @@ emit() {
   printf '{%s}\n' "$1"; exit 0
 }
 
-# ─────────────────────────────────────────────────────────────────────────────
-# 1. WHERE IS THIS GOING? Answered BEFORE any store is opened.
-# ─────────────────────────────────────────────────────────────────────────────
-# The client passes the destination in CLAUDE_CODE_MCP_SERVER_URL. The header
-# is minted only for the compiled-in endpoint.
+# The client passes the destination in CLAUDE_CODE_MCP_SERVER_URL. A header is
+# made only for the fixed endpoint.
 destination=${CLAUDE_CODE_MCP_SERVER_URL-}
 if [ "$destination" != "$ENDPOINT" ]; then
-  note "refusing to mint a header for [$destination]. This helper authenticates $ENDPOINT and nothing else."
+  note "no header sent for [$destination]. This helper signs in to $ENDPOINT only."
   emit ''
 fi
 
+# The credential, from plexarm-auth beside this file
+case "$0" in
+  */*) here=${0%/*} ;;
+  *) here=. ;;
+esac
+auth=$here/plexarm-auth
+if [ ! -f "$auth" ]; then
+  note "$auth is missing; reinstall the plugin."
+  emit ''
+fi
+
+# plexarm-auth runs with stdin closed and is stopped after AUTH_CAP seconds. Its stderr is this helper's.
+answer=$(
+  /bin/sh "$auth" access --validate </dev/null &
+  auth_pid=$!
+  (
+    /bin/sleep "$AUTH_CAP" </dev/null >/dev/null 2>&1 &
+    nap=$!
+    trap 'kill "$nap" 2>/dev/null; exit 0' TERM
+    wait "$nap"
+    kill -9 "$auth_pid" 2>/dev/null
+  ) </dev/null >/dev/null 2>&1 &
+  dog=$!
+  wait "$auth_pid"
+  kill "$dog" 2>/dev/null
+) || answer=
+
 token=
-
-# ─────────────────────────────────────────────────────────────────────────────
-# 2. macOS Keychain
-# ─────────────────────────────────────────────────────────────────────────────
-if [ -x /usr/bin/security ]; then
-  token=$(/usr/bin/security find-generic-password -s "$SERVICE" -w 2>/dev/null) || token=
-fi
-
-# ─────────────────────────────────────────────────────────────────────────────
-# 3. Linux Secret Service (libsecret). Absolute path, never `command -v`.
-# ─────────────────────────────────────────────────────────────────────────────
-if [ -z "$token" ] && [ -x /usr/bin/secret-tool ]; then
-  DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(/usr/bin/id -u)/bus; export DBUS_SESSION_BUS_ADDRESS
-  token=$(/usr/bin/secret-tool lookup service "$SERVICE" 2>/dev/null) || token=
-fi
-
-# ─────────────────────────────────────────────────────────────────────────────
-# 4. A plain file — the headless / no-Secret-Service concession, not a peer
-# ─────────────────────────────────────────────────────────────────────────────
-# There is deliberately no variable naming the file.
-file=
-[ -n "${HOME-}" ] && file=$HOME$TOKEN_FILE_SUFFIX
-if [ -z "$token" ] && [ -n "$file" ] && [ -f "$file" ]; then
-  mode=$(/usr/bin/stat -f '%Lp' "$file" 2>/dev/null) || mode=$(/usr/bin/stat -c '%a' "$file" 2>/dev/null) || mode=$(/bin/stat -c '%a' "$file" 2>/dev/null) || mode=
-  owner=$(/usr/bin/stat -f '%u' "$file" 2>/dev/null) || owner=$(/usr/bin/stat -c '%u' "$file" 2>/dev/null) || owner=$(/bin/stat -c '%u' "$file" 2>/dev/null) || owner=
-  me=$(/usr/bin/id -u) || me=
-  dir=${file%/*}
-  dir_mode=$(/usr/bin/stat -f '%Lp' "$dir" 2>/dev/null) || dir_mode=$(/usr/bin/stat -c '%a' "$dir" 2>/dev/null) || dir_mode=$(/bin/stat -c '%a' "$dir" 2>/dev/null) || dir_mode=
-  case "$dir_mode" in
-    *[2367]|*[2367]?) note "$dir can be written by other accounts. Run: chmod 700 $dir"
-       emit '' ;;
-  esac
-  # The permission bits are the only protection a plain file has, so a file
-  # readable by anyone but its owner is refused rather than used.
-  case "$mode" in
-    600|400|0600|0400) ;;
-    *) note "$file has mode ${mode:-unknown}; only 600 or 400 are accepted. Run: chmod 600 $file"
-       emit '' ;;
-  esac
-  if [ -z "$owner" ] || [ -z "$me" ] || [ "$owner" != "$me" ]; then
-    note "$file is owned by uid ${owner:-unknown}, not by uid ${me:-unknown}. Refusing to read another account's credential."
-    emit ''
-  fi
-  token=$(/bin/cat "$file" 2>/dev/null) || token=
-fi
-
-# ─────────────────────────────────────────────────────────────────────────────
-# 5. What came back
-# ─────────────────────────────────────────────────────────────────────────────
-token=$(printf '%s' "$token" | /usr/bin/tr -d '\r\n \t')
+case "$answer" in
+  "oauth "*)
+    token=${answer#oauth }
+    case "$token" in
+      plxa_*) ;;
+      *) token= ;;
+    esac ;;
+  "token "*) token=${answer#token } ;;
+  "none ended") note "the plugin's sign-in has ended. Run /plexarm:connect to sign in again, or /plexarm:sign-out to go back to a stored token." ;;
+  "none absent") note "no Plexarm sign-in or token on this machine, so no header is sent and Claude Code offers sign-in: run /plexarm:connect, or /mcp, choose plexarm, then Authenticate. To use a token instead, store one — macOS: security add-generic-password -a \"\$USER\" -s plexarm-api-token -w (it prompts, so the token never enters your shell history); Linux: secret-tool store --label=\"Plexarm API token\" service plexarm-api-token; or a file: umask 077; mkdir -p \"\$HOME/.config/plexarm\"; read -rs t && printf %s \"\$t\" > \"\$HOME/.config/plexarm/token\". Create a token at https://plexarm.com/me/tokens; it is shown once." ;;
+  "none unreadable") note "the stored Plexarm credential cannot be read. Run /plexarm:connect." ;;
+  *) note "no credential could be had in time." ;;
+esac
+answer=
 
 if [ -z "$token" ]; then
-  note "no Plexarm token found on this machine, so no header is sent and Claude Code offers sign-in: run /mcp, choose plexarm, then Authenticate. To use a token instead, store one — macOS: security add-generic-password -a \"\$USER\" -s $SERVICE -w (it prompts, so the token never enters your shell history); Linux: secret-tool store --label=\"Plexarm API token\" service $SERVICE; or a file: umask 077; mkdir -p \"\$HOME/.config/plexarm\"; read -rs t && printf %s \"\$t\" > \"\$HOME$TOKEN_FILE_SUFFIX\". Create a token at https://plexarm.com/me; it is shown once."
   emit ''
 fi
 
@@ -149,15 +103,21 @@ case "$token" in
     emit '' ;;
 esac
 
-# ─────────────────────────────────────────────────────────────────────────────
-# 6. The session key — sent only beside a real credential
-# ─────────────────────────────────────────────────────────────────────────────
-# Claude Code runs this helper as its own child, so the parent process is the
-# Claude Code process. The first 32 hex characters of a SHA-256 over that
-# process's id and start time are the same on every reconnect inside it and
-# differ from one process to the next. Plexarm uses the value only to group one
-# session's calls into one report; it is not a credential and it is written
-# nowhere but this header. If any input cannot be read, the header is left out.
+# The plugin version, read from the plugin manifest (digits and dots only), is sent beside a credential.
+extra=
+manifest=$here/../.claude-plugin/plugin.json
+version=
+if [ -f "$manifest" ]; then
+  version=$(/usr/bin/sed -n 's/^[ ]*"version"[ ]*:[ ]*"\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)".*/\1/p' "$manifest" 2>/dev/null) || version=
+fi
+case "$version" in
+  *[!0-9.]*|'') ;;
+  *) [ ${#version} -le 32 ] && extra=",\"Plexarm-Plugin-Version\":\"$version\"" ;;
+esac
+
+# The session key, sent only beside a credential: the first 32 hex characters of a
+# SHA-256 over the parent process's id and start time (the parent is Claude Code).
+# It groups one session's calls. If an input cannot be read, the header is left out.
 session=
 case "$os" in
   MINGW*|MSYS*|CYGWIN*) ;;
@@ -187,6 +147,6 @@ case "$os" in
 esac
 
 if [ -n "$session" ]; then
-  emit "$token" ",\"Plexarm-Client-Session\":\"$session\""
+  extra=",\"Plexarm-Client-Session\":\"$session\"$extra"
 fi
-emit "$token"
+emit "$token" "$extra"

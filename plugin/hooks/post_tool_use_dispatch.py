@@ -4,30 +4,23 @@ exec /bin/sh "${0%/*}/python.sh" "$0" "$@"
 
 Plexarm — the dispatch capture hook.
 
-Runs after Claude Code's `Agent` tool call (registered `async`, so it never
-delays the session). Off until you switch on Subagent recording (Personal
-Settings › Preferences on plexarm.com, once an owner or admin allows it for the
-account): it first asks the Plexarm API whether you have, with no body,
+Runs in the background after Claude Code's `Agent` tool call. Off until you switch on Subagent
+recording (Settings › Preferences on plexarm.com, once an owner or admin allows it for the
+account). It first asks the Plexarm API whether you have, with no body:
 
     GET https://api.plexarm.com/records/dispatch/consent
     Authorization: Bearer <your token>
 
-and only on the answer `{"on": true}` does it read what Claude Code passed it
-and send which agent started which:
+Only on the answer `{"on": true}` does it send which agent started which:
 
     POST https://api.plexarm.com/records/dispatch
     Authorization: Bearer <your token>
     {"call_id": ..., "dispatcher": ..., "dispatched": ...}
 
-Three fields and nothing else: the tool call's id, the type of the agent that
-made the call (`null` on the main session), and the type of the agent started.
-It never reads, keeps or sends the prompt, the description, the output, the
-session id or any path. It uses only a token from your credential store, never
-one from the environment. It prints nothing, so it adds nothing to the
-session's context.
-
-Turn it off with `PLEXARM_HOOKS_OFF=post_tool_use_dispatch`, or in
-`switches.json`.
+Those are the tool call's id, the type of the agent that made the call (`null` on the main
+session), and the type of the agent started. It sends no prompt, description, output, session id
+or path, and prints nothing. The token comes from the plugin's credential store.
+Switch off: `PLEXARM_HOOKS_OFF=post_tool_use_dispatch`, or in `switches.json`.
 """
 
 from __future__ import annotations
@@ -35,7 +28,6 @@ from __future__ import annotations
 import http.client
 import json
 import os
-import random
 import re
 import signal
 import socket
@@ -44,121 +36,77 @@ import threading
 import time
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# THE CREDENTIAL, through the shared resolver in `plexarm_credential.py`.
-#
-# The import is wrapped and the same lookup order repeated below it, so that a
-# broken install never turns into a failing hook. Keep this copy reading in the
-# same order as the module.
-# ─────────────────────────────────────────────────────────────────────────────
+# The credential, from `plexarm_credential.py`. The fallback makes the same calls; keep both the same.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
-    from plexarm_credential import (  # noqa: E402
-        STORE_SERVICE,
-        TOKEN_ENV,
-        resolve_token,
-        resolve_token_with_source,
-        store_token,
-    )
+    from plexarm_credential import TOKEN_ENV, after_rejection, credential  # noqa: E402
 except BaseException:  # noqa: BLE001 - a hook must not fail on its own imports
+    import hashlib as _hashlib
     import subprocess as _subprocess
 
     TOKEN_ENV = "PLEXARM_TOKEN"
-    STORE_SERVICE = "plexarm-api-token"
-    STORE_FILE = ".config/plexarm/token"
-    STORE_TIMEOUT_SECONDS = 3.0
-    _FALLBACK_STORE = {"read": True}
 
-    def store_token():  # type: ignore[misc]
-        _FALLBACK_STORE["read"] = True
+    def _fallback_access(extra: list, timeout: float) -> tuple:
+        helpers = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "helpers")
         if os.name == "nt":
-            # The helper the MCP tools use, by fixed paths; see plexarm_credential.
-            helper = os.path.join(
-                os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "helpers", "plexarm-headers.ps1"
+            command = [
+                "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+                "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                "-File", os.path.join(helpers, "plexarm-headers.ps1"), "-TokenOnly",
+            ]  # fmt: skip
+            env = {"SystemRoot": "C:\\Windows"}
+        else:
+            command = ["/bin/sh", os.path.join(helpers, "plexarm-auth"), "access", *extra]
+            env = {"PATH": "/usr/bin:/bin"}
+        try:
+            completed = _subprocess.run(  # noqa: S603 - absolute path, no shell
+                command,
+                capture_output=True,
+                text=True,
+                timeout=min(timeout, 8.0),
+                env=env,
+                stdin=_subprocess.DEVNULL,
+                check=False,
             )
-            try:
-                completed = _subprocess.run(  # noqa: S603 - absolute path, no shell
-                    [
-                        "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
-                        "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-                        "-File", helper, "-TokenOnly",
-                    ],  # fmt: skip
-                    capture_output=True,
-                    text=True,
-                    timeout=8.0,
-                    env={"SystemRoot": "C:\\Windows"},
-                    stdin=_subprocess.DEVNULL,
-                    check=False,
-                )
-            except (OSError, _subprocess.SubprocessError):
-                completed = None
-            if completed is None or completed.returncode != 0:
-                _FALLBACK_STORE["read"] = False
-                return None
-            return completed.stdout.strip() or None
-        command = None
-        if os.path.exists("/usr/bin/security"):
-            command = ["/usr/bin/security", "find-generic-password", "-s", STORE_SERVICE, "-w"]
-        elif os.path.exists("/usr/bin/secret-tool"):
-            command = ["/usr/bin/secret-tool", "lookup", "service", STORE_SERVICE]
-        if command is not None:
-            try:
-                completed = _subprocess.run(  # noqa: S603 - absolute path, no shell
-                    command,
-                    capture_output=True,
-                    text=True,
-                    timeout=STORE_TIMEOUT_SECONDS,
-                    env={
-                        "PATH": "/usr/bin:/bin",
-                        "DBUS_SESSION_BUS_ADDRESS": f"unix:path=/run/user/{os.getuid()}/bus",
-                    },
-                    stdin=_subprocess.DEVNULL,
-                    check=False,
-                )
-            except (OSError, _subprocess.SubprocessError):
-                completed = None
-            if completed is not None and completed.returncode == 0 and completed.stdout.strip():
-                return completed.stdout.strip()
-        try:
-            import pwd
+        except (OSError, _subprocess.SubprocessError, ValueError):
+            return ("none", "unavailable")
+        words = completed.stdout.strip().split()
+        if completed.returncode != 0:
+            return ("none", "unavailable")
+        # Windows prints `token <t>`, `none absent` or `none unreadable`.
+        kinds = ("token", "none") if os.name == "nt" else ("oauth", "token", "none")
+        if len(words) == 2 and words[0] in kinds:
+            return words[0], words[1]
+        return ("none", "unavailable")
 
-            home = pwd.getpwuid(os.getuid()).pw_dir
-        except (ImportError, KeyError, OSError):
-            home = None
-        if not home:
-            if command is None:
-                _FALLBACK_STORE["read"] = False
+    def credential(timeout: float = 8.0, cached: bool = False) -> tuple:  # type: ignore[misc]
+        return _fallback_access(["--cached"] if cached else [], timeout)
+
+    def after_rejection(kind: str, value: str, timeout: float = 8.0):  # type: ignore[misc]
+        if kind != "oauth" or os.name == "nt":
             return None
-        path = os.path.join(home, STORE_FILE)
-        try:
-            info = os.stat(path)
-            if os.stat(os.path.dirname(path)).st_mode & 0o022:
-                return None
-            if (info.st_mode & 0o170000) != 0o100000:
-                return None
-            if (info.st_mode & 0o777) not in (0o600, 0o400):
-                return None
-            if info.st_uid != os.getuid():
-                return None
-            with open(path, encoding="utf-8") as handle:
-                return handle.read().strip() or None
-        except OSError:
-            return None
+        digest = _hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
+        fresh = _fallback_access(["--rejected", digest], timeout)
+        return fresh if fresh[0] == "oauth" and fresh[1] != value else None
 
-    def store_was_read():  # type: ignore[misc]
-        return _FALLBACK_STORE["read"]
 
-    def resolve_token_with_source(environ):  # type: ignore[misc]
-        value = store_token()
-        if value:
-            return value, "store"
-        value = (environ.get(TOKEN_ENV) or "").strip()
-        if value:
-            return value, "environment"
-        return None, None
+# The retry policy, from `plexarm_retry.py`. The fallback sends once and does not retry.
+try:
+    from plexarm_retry import (  # noqa: E402
+        ATTEMPT_HEADER,
+        HOOK_MAX_ATTEMPTS,
+        retry_after_seconds,
+        with_retry,
+    )
+except BaseException:  # noqa: BLE001 - a hook must not fail on its own imports
+    ATTEMPT_HEADER = "X-Plexarm-Attempt"
+    HOOK_MAX_ATTEMPTS = 1
 
-    def resolve_token(environ):  # type: ignore[misc]
-        return resolve_token_with_source(environ)[0]
+    def retry_after_seconds(value):  # type: ignore[misc]
+        return None
+
+    def with_retry(attempt_once, **_ignored):  # type: ignore[misc]
+        return attempt_once(1)[0], 1
 
 
 API_HOST = "api.plexarm.com"
@@ -166,17 +114,8 @@ API_PATH = "/records/dispatch"
 CONSENT_PATH = "/records/dispatch/consent"
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# THE SWITCHBOARD — is this hook on at all?
-#
-# `switches.json`, beside this file, carries the shipped default for every hook
-# in the plugin. `PLEXARM_HOOKS_OFF` and `PLEXARM_HOOKS_ON` override it on one
-# machine: comma-separated hook names, set for example in the `env` block of a
-# user's `settings.json`. OFF beats ON beats the file beats default-on.
-#
-# This block is copied verbatim into every Python hook in this directory,
-# because each hook runs as a standalone script. Keep the copies identical.
-# ─────────────────────────────────────────────────────────────────────────────
+# Is this hook on? `switches.json` holds the default, and PLEXARM_HOOKS_OFF or
+# PLEXARM_HOOKS_ON overrides it (OFF wins). Keep this block identical in every hook.
 HOOK_NAME = "post_tool_use_dispatch"
 SWITCHES_FILE = "switches.json"
 SWITCH_ON_ENV = "PLEXARM_HOOKS_ON"
@@ -202,30 +141,23 @@ def switched_on(name: str, environ: dict) -> bool:
         return True
 
 
-#: Bounded in the client: an `async` hook has no enforced timeout.
+#: Connect and read timeouts, set in the client.
 CONNECT_TIMEOUT_SECONDS = 2.0
-READ_TIMEOUT_SECONDS = 3.0
+READ_TIMEOUT_SECONDS = 5.0
 
-#: A socket timeout does not bound the name lookup, so the lookup runs on a
-#: worker thread that is abandoned after this long.
+#: Name lookup limit; the lookup runs on a worker thread.
 RESOLVE_TIMEOUT_SECONDS = 2.0
 
-#: The tool names a dispatch arrives under (`Task` is the former name).
+#: The tool names a dispatch arrives under.
 DISPATCH_TOOLS = frozenset({"Agent", "Task"})
 
 #: A value outside these bounds is not sent.
 _CALL_ID = re.compile(r"^[A-Za-z0-9_.:-]{1,200}$")
-#: Identifier characters only (a plugin agent's type carries a `:`); anything
-#: else — a control byte, a space — is not sent.
+#: Identifier characters only (a plugin agent's type carries a `:`). Anything else is not sent.
 _AGENT_TYPE = re.compile(r"^[A-Za-z0-9_.:-]{1,100}$")
 
-#: A busy server answers 503, or 429 when too many requests are in flight. The
-#: call id makes a replay harmless, so either is retried a bounded number of
-#: times with jitter. An answer whose `Retry-After` is longer than the next
-#: delay is not retried: the server named a later time than this hook waits.
-#: Nothing else is retried.
-RETRY_STATUSES = (429, 503)
-RETRY_DELAYS_SECONDS = (0.5, 1.5)
+#: A busy answer follows the shared policy in `plexarm_retry.py`, up to `HOOK_MAX_ATTEMPTS`.
+#: Nothing else is retried, and the consent question is not.
 
 
 def _agent_type(value: object) -> str | None:
@@ -236,10 +168,7 @@ def _agent_type(value: object) -> str | None:
 
 def body_from(payload: object) -> dict | None:
     """The request body, or None when this call is not a dispatch to send.
-
-    Reads four keys of the payload — `tool_name`, `tool_use_id`, `agent_type`
-    and `tool_input.subagent_type` — and copies three. Nothing else is touched.
-    """
+    Reads `tool_name`, `tool_use_id`, `agent_type` and `tool_input.subagent_type`, and copies three."""
     if not isinstance(payload, dict) or payload.get("tool_name") not in DISPATCH_TOOLS:
         return None
     call_id = payload.get("tool_use_id")
@@ -250,7 +179,7 @@ def body_from(payload: object) -> dict | None:
         return None
     dispatched = _agent_type(tool_input.get("subagent_type"))
     if dispatched is None:
-        # No type, no row: never a guessed one.
+        # No type, nothing sent.
         return None
     if "agent_type" in payload and payload["agent_type"] is not None:
         dispatcher = _agent_type(payload["agent_type"])
@@ -261,16 +190,33 @@ def body_from(payload: object) -> dict | None:
     return {"call_id": call_id, "dispatcher": dispatcher, "dispatched": dispatched}
 
 
-def consented(token: str) -> bool:
-    """`GET /records/dispatch/consent`, asked once and never retried.
+class Held:
+    """The credential this run sends. It uses the cached key (`access --cached`) and does not renew the sign-in."""
 
-    `True` only for a 200 whose body is a JSON object with `"on": true` — the
-    JSON literal, not `1`, not `"true"`. Other keys are ignored: they cannot
-    grant anything, and a field the server adds later must not switch every
-    installed copy off. Anything else, an older server's 404 and a busy
-    server's 503 included, is "off".
-    """
-    status, raw = exchange("GET", CONSENT_PATH, token, None)
+    def __init__(self, kind: str, value: str):
+        self.kind = kind
+        self.value = value
+
+
+#: When this run started.
+_STARTED = time.monotonic()
+
+
+def remaining() -> float:
+    """Seconds left for a credential call inside this run's own budget."""
+    return max(0.0, min(8.0, WALL_CLOCK_SECONDS - 1.0 - (time.monotonic() - _STARTED)))
+
+
+def _held(credential_or_token) -> Held:
+    """A bare token string is treated as a token."""
+    return credential_or_token if isinstance(credential_or_token, Held) else Held("token", credential_or_token)
+
+
+def consented(held: Held) -> bool:
+    """`GET /records/dispatch/consent`, asked once. True only for a 200 whose body is a
+    JSON object with `"on": true`; anything else is off."""
+    held = _held(held)
+    status, raw = exchange("GET", CONSENT_PATH, held.value, None)
     if status != 200:
         return False
     try:
@@ -280,42 +226,27 @@ def consented(token: str) -> bool:
     return type(answer) is dict and answer.get("on") is True
 
 
-def send(token: str, body: dict) -> int:
-    """`POST /records/dispatch`, retrying a busy answer. Returns the last status."""
-    status, retry_after = post(token, body)
-    for delay in RETRY_DELAYS_SECONDS:
-        if status not in RETRY_STATUSES:
-            break
-        wait = delay * (0.5 + random.random())
-        if retry_after is not None:
-            if retry_after > delay:
-                break
-            wait = max(wait, retry_after)
-        time.sleep(wait)
-        status, retry_after = post(token, body)
+def send(held: Held, body: dict) -> int:
+    """`POST /records/dispatch`, retrying a busy answer by the shared policy.
+    The same body and call id on every attempt. Returns the last status."""
+    held = _held(held)
+    status, _attempts = with_retry(
+        lambda attempt: post(held.value, body, attempt),
+        max_attempts=HOOK_MAX_ATTEMPTS,
+        sleep=time.sleep,
+    )
     return status
 
 
-def post(token: str, body: dict) -> tuple[int, float | None]:
-    """One attempt. Returns the status (0 for no answer) and the answer's
-    `Retry-After` in seconds, or None when it sent none."""
-    status, _raw, retry_after = request("POST", API_PATH, token, body)
+def post(token: str, body: dict, attempt: int = 1) -> tuple[int, float | None]:
+    """One attempt, numbered from 1. Returns the status (0 for no answer) and
+    the answer's `Retry-After` in seconds, or None."""
+    status, _raw, retry_after = request("POST", API_PATH, token, body, attempt)
     return status, retry_after
 
 
-def retry_after_seconds(value: str | None) -> float | None:
-    """`Retry-After` as seconds. A value that is not whole seconds counts as
-    longer than any delay here, so it is never retried early."""
-    if value is None:
-        return None
-    value = value.strip()
-    return float(value) if value.isdigit() else float("inf")
-
-
 def _addresses(host: str, port: int) -> list:
-    """`getaddrinfo` for `host`, or `[]` when it fails or outlasts
-    `RESOLVE_TIMEOUT_SECONDS`. The worker thread is a daemon, so a lookup that
-    never returns cannot keep the hook running."""
+    """`getaddrinfo` for `host`, or `[]` when it fails or takes longer than `RESOLVE_TIMEOUT_SECONDS`."""
     found: list = []
 
     def lookup() -> None:
@@ -351,11 +282,7 @@ def _open_socket(address: tuple, timeout: float, source_address=None) -> socket.
 
 
 def _connection() -> http.client.HTTPSConnection:
-    """An HTTPS connection to `API_HOST` whose name lookup is bounded too.
-
-    Only the TCP connect uses the looked-up address; the certificate is still
-    verified against `API_HOST`.
-    """
+    """An HTTPS connection to `API_HOST` with a bounded name lookup."""
     connection = http.client.HTTPSConnection(API_HOST, timeout=CONNECT_TIMEOUT_SECONDS)
     connection._create_connection = _open_socket  # type: ignore[attr-defined]
     return connection
@@ -373,16 +300,18 @@ def exchange(method: str, path: str, token: str, body: dict | None) -> tuple[int
 
 
 def request(
-    method: str, path: str, token: str, body: dict | None
+    method: str, path: str, token: str, body: dict | None, attempt: int | None = None
 ) -> tuple[int, bytes, float | None]:
-    """`exchange`, plus the answer's `Retry-After` in seconds (None when absent
-    or when there was no answer)."""
+    """`exchange`, plus the answer's `Retry-After` in seconds (None when absent).
+    A numbered attempt sends its number in `X-Plexarm-Attempt`."""
     conn = connection()
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": "application/json",
         "User-Agent": "plexarm-plugin-hook",
     }
+    if attempt is not None:
+        headers[ATTEMPT_HEADER] = str(int(attempt))
     encoded = None
     if body is not None:
         encoded = json.dumps(body).encode("utf-8")
@@ -404,11 +333,8 @@ def request(
             pass
 
 
-#: An `async` hook has no enforced timeout; this bounds the whole run (the
-#: credential store, a slow answer) where the platform allows it. The name
-#: lookup is bounded by `_addresses`, because a signal handler does not run
-#: while a lookup is blocked in the C library.
-WALL_CLOCK_SECONDS = 8
+#: Bounds the whole run, where the platform allows it.
+WALL_CLOCK_SECONDS = 20
 
 
 def main() -> int:
@@ -424,15 +350,13 @@ def main() -> int:
 
 
 def run() -> int:
-    # The order is the consent: switch, credential, question — and only then
-    # stdin, which carries the agent's prompt and output. Nothing before the
-    # answer reads it, not even to discard it.
+    # Order: switch, credential, consent question, and only then stdin.
     if not switched_on(HOOK_NAME, os.environ):
         return 0
-    token, source = resolve_token_with_source(os.environ)
-    if not token or source != "store":
+    held = Held(*credential(remaining(), cached=True))
+    if held.kind not in ("oauth", "token"):
         return 0
-    if not consented(token):
+    if not consented(held):
         return 0
     try:
         payload = json.loads(sys.stdin.read() or "null")
@@ -442,7 +366,7 @@ def run() -> int:
     del payload
     if body is None:
         return 0
-    send(token, body)
+    send(held, body)
     return 0
 
 if __name__ == "__main__":

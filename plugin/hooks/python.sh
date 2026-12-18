@@ -1,8 +1,6 @@
 #!/bin/sh
 # Plexarm — starts a hook with the Python 3 installed on this machine.
-#
-# The hooks call it with their own path. It looks in the usual install locations
-# for the system it runs on.
+# It looks in the usual install locations for the system it runs on.
 PATH=/usr/bin:/bin; export PATH
 unset BASH_ENV ENV CDPATH LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT
 unset OPENSSL_CONF OPENSSL_MODULES OPENSSL_ENGINES

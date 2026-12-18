@@ -1,43 +1,34 @@
-# Plexarm - the MCP Authorization header on Windows, minted at connect time from
-# the token file in your own user folder. plexarm-headers.cmd runs this file.
-#
-# It prints one line of JSON on stdout and nothing else. Every path that cannot
-# produce a real credential prints {} (no header), so Claude Code offers sign-in:
-# it does not offer it while the helper supplies an Authorization header.
-#
-# Where it looks: %USERPROFILE%\.config\plexarm\token, a file only your account
-# can read (Windows administrators aside).
-#
-# It never takes the token as an argument, never reads it from the environment,
-# never writes it anywhere, and never contacts the network.
-# -TokenOnly is how the plugin's session hooks read the same file: it prints the
-# token alone, or nothing.
+# Plexarm - the MCP Authorization header on Windows. It reads the token file in your
+# own user folder, %USERPROFILE%\.config\plexarm\token, and prints one line of JSON,
+# or {} (no header) when there is no usable token. plexarm-headers.cmd runs this file.
+# It checks the file's owner and permissions first. It does not contact the network.
+# -TokenOnly is how the plugin's session hooks read the same file. It prints one
+# line: `token <token>`, `none absent` when there is no token file, or
+# `none unreadable` when there is one that cannot be used.
 param([switch] $TokenOnly)
 $ErrorActionPreference = 'Stop'
 
-# Compiled in. The destination is not a parameter and never becomes one.
+# Fixed in this file.
 $Endpoint = 'https://api.plexarm.com/mcp'
 function Write-Header([string] $value) {
     [Console]::Out.WriteLine('{"Authorization":"Bearer ' + $value + '"}')
     exit 0
 }
 
-# Diagnostics go to stderr, for a person running this by hand. Without a token
-# no header is sent at all.
-function Stop-Without([string] $reason) {
+# Diagnostics go to stderr. Without a token no header is sent.
+function Stop-Without([string] $reason, [string] $answer = 'unreadable') {
     [Console]::Error.WriteLine('plexarm: ' + $reason)
-    if ($TokenOnly) { exit 0 }
+    if ($TokenOnly) { [Console]::Out.WriteLine('none ' + $answer); exit 0 }
     [Console]::Out.WriteLine('{}')
     exit 0
 }
 
-# 1. Where is this going? Answered before the file is opened.
+# 1. The destination must be the fixed endpoint.
 if (-not $TokenOnly -and -not [string]::Equals($env:CLAUDE_CODE_MCP_SERVER_URL, $Endpoint, [StringComparison]::Ordinal)) {
-    Stop-Without "refusing to mint a header for [$env:CLAUDE_CODE_MCP_SERVER_URL]. This helper authenticates $Endpoint and nothing else."
+    Stop-Without "no header sent for [$env:CLAUDE_CODE_MCP_SERVER_URL]. This helper signs in to $Endpoint only."
 }
 
-# True when an account other than the owner, SYSTEM or the administrators holds
-# any of the rights in $mask. The groups here are the ones that mean "other people".
+# True when Everyone, Users or another broad group holds any of the rights in $mask.
 function Test-Shared($acl, [int] $mask) {
     $sidType = [System.Security.Principal.SecurityIdentifier]
     foreach ($rule in $acl.GetAccessRules($true, $true, $sidType)) {
@@ -60,10 +51,11 @@ try {
     $file = [IO.Path]::Combine($folder, 'token')
 
     if (-not $userFolder -or -not [IO.File]::Exists($file)) {
-        Stop-Without "no Plexarm token found at $file, so no header is sent and Claude Code offers sign-in: run /mcp, choose plexarm, then Authenticate. To use a token instead, create one at https://plexarm.com/me and store it with /plexarm:connect."
+        # Do not name the connect command here: on Windows it only describes the token.
+        Stop-Without "no Plexarm token found at $file, so no header is sent and Claude Code offers sign-in: run /mcp, choose plexarm, then Authenticate. To use a token instead, create one at https://plexarm.com/me/tokens and save it in that file." 'absent'
     }
 
-    # 2. Only a file nobody else can read or change, in a folder nobody else can change.
+    # 2. Check the owner and permissions of the file, and the permissions of its folder.
     $acl = [IO.File]::GetAccessControl($file)
     $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
     $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
@@ -77,7 +69,7 @@ try {
         Stop-Without "$folder can be changed by other accounts. Remove their access in the folder's Security settings."
     }
 
-    # 3. What came back. ReadAllText also reads the encodings Windows tools write.
+    # 3. ReadAllText also reads the encodings Windows tools write.
     $token = [IO.File]::ReadAllText($file) -replace '\s', ''
     if ($token -cnotmatch '^[A-Za-z0-9_.~-]+$') {
         Stop-Without 'the stored Plexarm token is empty or has characters a token never has. Store it again.'
@@ -85,5 +77,5 @@ try {
 } catch {
     Stop-Without ('the token file could not be read: ' + $_.Exception.Message)
 }
-if ($TokenOnly) { [Console]::Out.WriteLine($token); exit 0 }
+if ($TokenOnly) { [Console]::Out.WriteLine('token ' + $token); exit 0 }
 Write-Header $token
